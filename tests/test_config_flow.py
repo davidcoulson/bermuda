@@ -6,7 +6,10 @@ import re
 from types import MethodType, SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+import pytest
+import probatio
 from bluetooth_data_tools import monotonic_time_coarse
+from homeassistant.helpers import config_validation as cv
 from homeassistant import config_entries
 from homeassistant import data_entry_flow
 from homeassistant.core import HomeAssistant
@@ -16,6 +19,7 @@ from homeassistant.data_entry_flow import FlowResultType
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.bermuda.config_flow import BermudaOptionsFlowHandler
+from custom_components.bermuda.const import CONF_ATTENUATION, CONF_REF_POWER
 from custom_components.bermuda.const import CONF_DEVICES
 from custom_components.bermuda.const import CONF_SAVE_AND_CLOSE
 from custom_components.bermuda.const import CONF_SCANNER_INFO
@@ -260,3 +264,34 @@ async def test_calibration2_save_survives_an_area_change_while_the_form_is_open(
 
     assert result == {"saved": True}
     assert handler.options[CONF_RSSI_OFFSETS] == dict(zip(addresses, [4, 5], strict=True))
+
+
+async def _open_step(hass, entry, step):
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    return await hass.config_entries.options.async_configure(result["flow_id"], user_input={"next_step_id": step})
+
+
+@pytest.mark.parametrize("step", ["globalopts", "calibration1_global"])
+async def test_options_form_schemas_serialise(hass: HomeAssistant, setup_bermuda_entry: MockConfigEntry, step):
+    """HA (probatio.to_field_list, formerly voluptuous_serialize) serialises each form schema for the frontend; a plain function in it gave HTTP 500."""
+    result = await _open_step(hass, setup_bermuda_entry, step)
+    assert result["type"] == FlowResultType.FORM
+    probatio.to_field_list(result["data_schema"], custom_serializer=cv.custom_serializer)
+
+
+@pytest.mark.parametrize(
+    ("key", "bad"),
+    [
+        (CONF_ATTENUATION, float("inf")),  # nan and -inf already fail Range
+        (CONF_REF_POWER, float("nan")),
+        (CONF_REF_POWER, float("inf")),
+        (CONF_REF_POWER, float("-inf")),
+    ],
+)
+async def test_globalopts_rejects_non_finite(hass: HomeAssistant, setup_bermuda_entry: MockConfigEntry, key, bad):
+    result = await _open_step(hass, setup_bermuda_entry, "globalopts")
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], user_input=MOCK_OPTIONS_GLOBALS | {key: bad}
+    )
+    assert result["type"] == FlowResultType.FORM
+    assert list(result["errors"]) == [key]

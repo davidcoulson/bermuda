@@ -83,9 +83,23 @@ def _finite(value: float) -> float:
 # Path-loss exponent: rssi_to_metres divides by it, so zero (or NaN) aborted
 # every update cycle. Any positive finite value works; real-world ones sit
 # around 2-4. No upper bound: a value that works today must still save.
-ATTENUATION_SCHEMA = vol.All(vol.Coerce(float), _finite, vol.Range(min=0, min_included=False))
+# The *_FIELD schemas are what forms show: HA serialises a form schema for the
+# frontend and cannot serialise a plain function like _finite. Submitted values
+# go through _nonfinite_errors instead.
+ATTENUATION_FIELD = vol.All(vol.Coerce(float), vol.Range(min=0, min_included=False))
+ATTENUATION_SCHEMA = vol.All(ATTENUATION_FIELD, _finite)
 # RSSI expected at 1 m, in dBm: any finite value.
-REF_POWER_SCHEMA = vol.All(vol.Coerce(float), _finite)
+REF_POWER_FIELD = vol.Coerce(float)
+REF_POWER_SCHEMA = vol.All(REF_POWER_FIELD, _finite)
+
+
+def _nonfinite_errors(user_input: dict) -> dict[str, str]:
+    """Form errors for a submitted attenuation or ref_power that is NaN or infinite."""
+    return {
+        key: "Must be a finite number."
+        for key in (CONF_ATTENUATION, CONF_REF_POWER)
+        if key in user_input and not usable_number(user_input[key])
+    }
 
 
 def _attenuation_usable(value: float) -> bool:
@@ -260,9 +274,12 @@ class BermudaOptionsFlowHandler(OptionsFlowWithConfigEntry):
 
     async def async_step_globalopts(self, user_input=None):
         """Handle global options flow."""
+        errors = {}
         if user_input is not None:
-            self.options.update(user_input)
-            return await self._update_options()
+            errors = _nonfinite_errors(user_input)
+            if not errors:
+                self.options.update(user_input)
+                return await self._update_options()
 
         data_schema = {
             vol.Required(
@@ -288,18 +305,18 @@ class BermudaOptionsFlowHandler(OptionsFlowWithConfigEntry):
             vol.Required(
                 CONF_ATTENUATION,
                 default=_attenuation_default(self.options),
-            ): ATTENUATION_SCHEMA,
+            ): ATTENUATION_FIELD,
             vol.Required(
                 CONF_REF_POWER,
                 default=_ref_power_default(self.options),
-            ): REF_POWER_SCHEMA,
+            ): REF_POWER_FIELD,
             vol.Required(
                 CONF_CREATE_SCANNER_ENTITIES,
                 default=self.options.get(CONF_CREATE_SCANNER_ENTITIES, DEFAULT_CREATE_SCANNER_ENTITIES),
             ): bool,
         }
 
-        return self.async_show_form(step_id="globalopts", data_schema=vol.Schema(data_schema))
+        return self.async_show_form(step_id="globalopts", data_schema=vol.Schema(data_schema), errors=errors)
 
     async def async_step_selectdevices(self, user_input=None):
         """Handle a flow initialized by the user."""
@@ -435,7 +452,7 @@ class BermudaOptionsFlowHandler(OptionsFlowWithConfigEntry):
             "summary_end": "</summary>",
         }
 
-        if user_input is not None:
+        if user_input is not None and not _nonfinite_errors(user_input):
             if user_input[CONF_SAVE_AND_CLOSE]:
                 # Update the running options (this propagates to coordinator etc)
                 self.options.update(
@@ -492,15 +509,23 @@ class BermudaOptionsFlowHandler(OptionsFlowWithConfigEntry):
             vol.Required(
                 CONF_REF_POWER,
                 default=self._last_ref_power if self._last_ref_power is not None else _ref_power_default(self.options),
-            ): REF_POWER_SCHEMA,
+            ): REF_POWER_FIELD,
             vol.Required(
                 CONF_ATTENUATION,
                 default=self._last_attenuation
                 if self._last_attenuation is not None
                 else _attenuation_default(self.options),
-            ): ATTENUATION_SCHEMA,
+            ): ATTENUATION_FIELD,
             vol.Optional(CONF_SAVE_AND_CLOSE, default=False): vol.Coerce(bool),
         }
+        if user_input is not None and (errors := _nonfinite_errors(user_input)):
+            return self.async_show_form(
+                step_id="calibration1_global",
+                errors=errors,
+                data_schema=vol.Schema(data_schema),
+                description_placeholders=_ugly_token_hack
+                | {"suffix": "After you click Submit, the new distances will be shown here."},
+            )
         if user_input is None:
             return self.async_show_form(
                 step_id="calibration1_global",
