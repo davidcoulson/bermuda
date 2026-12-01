@@ -87,7 +87,8 @@ async def test_reload_code_replaces_the_modules(
             patch("yaml.load", return_value={"uuids": [], "company_identifiers": []}),
         ):
             await hass.services.async_call(DOMAIN, "reload_code", {}, blocking=True)
-            await hass.async_block_till_done()
+            # The manufacturer yaml loads in a background task: let it finish inside the mocks.
+            await hass.async_block_till_done(wait_background_tasks=True)
         assert setup_bermuda_entry.state == ConfigEntryState.LOADED
         assert sys.modules["custom_components.bermuda"] is not old["custom_components.bermuda"]
         coordinator_module = sys.modules["custom_components.bermuda.coordinator"]
