@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import sys
 from pathlib import Path
@@ -66,28 +67,28 @@ async def test_setup_entry_exception(hass, error_on_get_data):
     #     assert await async_setup_entry(hass, config_entry)
 
 
-async def test_reload_code_replaces_the_modules(hass: HomeAssistant, bypass_get_data, setup_bermuda_entry: MockConfigEntry):
+async def test_reload_code_replaces_the_modules(
+    hass: HomeAssistant, bypass_get_data, setup_bermuda_entry: MockConfigEntry
+):
     """bermuda.reload_code re-imports the package and sets the entry up again."""
     old = {n: m for n, m in sys.modules.items() if n.startswith("custom_components.bermuda")}
     old_flow = config_entries.HANDLERS[DOMAIN]
 
-    class _EmptyYaml:
-        """Stands in for the manufacturer yaml files, which the test config dir does not have."""
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *exc):
-            return False
-
-        async def read(self):
-            return '{"uuids": [], "company_identifiers": []}'
-
     try:
         # The conftest patches name the old module objects, so they do not cover the re-imported ones.
-        with patch("aiofiles.open", return_value=_EmptyYaml()):
+        # The test config dir has no manufacturer yaml files, so stand in for them (only them).
+        real_open = Path.open
+        with (
+            patch.object(
+                Path,
+                "open",
+                lambda path, *a, **kw: io.StringIO() if path.suffix == ".yaml" else real_open(path, *a, **kw),
+            ),
+            patch("yaml.load", return_value={"uuids": [], "company_identifiers": []}),
+        ):
             await hass.services.async_call(DOMAIN, "reload_code", {}, blocking=True)
-            await hass.async_block_till_done()
+            # The manufacturer yaml loads in a background task: let it finish inside the mocks.
+            await hass.async_block_till_done(wait_background_tasks=True)
         assert setup_bermuda_entry.state == ConfigEntryState.LOADED
         assert sys.modules["custom_components.bermuda"] is not old["custom_components.bermuda"]
         coordinator_module = sys.modules["custom_components.bermuda.coordinator"]
@@ -116,8 +117,13 @@ async def test_reload_clears_only_marketplaces_running_version_repairs(hass, mon
         ("bermuda", "restart_required_x/1.2.3", "bermuda"),
     ):
         ir.async_create_issue(
-            hass, domain, issue_id, is_fixable=False, issue_domain=issue_domain,
-            severity=ir.IssueSeverity.WARNING, translation_key="x",
+            hass,
+            domain,
+            issue_id,
+            is_fixable=False,
+            issue_domain=issue_domain,
+            severity=ir.IssueSeverity.WARNING,
+            translation_key="x",
         )
     mod._clear_marketplace_restart(hass)
     assert set(ir.async_get(hass).issues) == {
