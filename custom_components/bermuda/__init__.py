@@ -20,6 +20,7 @@ from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import restore_state
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.entity_registry import async_migrate_entries
 from homeassistant.helpers.service import async_register_admin_service
@@ -29,6 +30,7 @@ from homeassistant.loader import BASE_PRELOAD_PLATFORMS
 from .const import (
     _LOGGER,
     CONF_DEVICES,
+    CONF_SCANNER_RADII,
     DOMAIN,
     FINDMY_STORAGE_KEY,
     FINDMY_STORAGE_VERSION,
@@ -145,16 +147,60 @@ def _clear_marketplace_restart(hass) -> None:
             ir.async_delete_issue(hass, domain, issue_id)
 
 
-def _remove_orphan_radius_entities(hass: HomeAssistant, entry: BermudaConfigEntry) -> None:
-    """Drop integration-disabled scanner radius entities, then detach devices left with no entities."""
+def _entity_number(hass: HomeAssistant, entity_id: str) -> float:
+    """Last known value of a number entity: live state, else the restore cache. 0 if none."""
+    candidates = []
+    if (state := hass.states.get(entity_id)) is not None:
+        candidates.append(state.state)
+    if (stored := restore_state.async_get(hass).last_states.get(entity_id)) is not None:
+        candidates.append((stored.extra_data.as_dict() if stored.extra_data else {}).get("native_value"))
+        candidates.append(stored.state.state)
+    for raw in candidates:
+        try:
+            return float(raw)
+        except (TypeError, ValueError):
+            continue
+    return 0
+
+
+def _scanner_ids(scanner) -> set[str]:
+    """Every id a scanner has been known by (unique_id changes when its wifi mac turns up)."""
+    ids = (scanner.address, scanner.unique_id, scanner.address_ble_mac, scanner.address_wifi_mac)
+    return {str(i).lower() for i in ids if i}
+
+
+def _migrate_radius_entities(hass: HomeAssistant, entry: BermudaConfigEntry) -> None:
+    """
+    Move values of the old per-scanner radius number entities into options, then remove them.
+
+    Only devices whose last Bermuda entity this removes are detached from the config entry.
+    """
     ent_reg = er.async_get(hass)
     dev_reg = dr.async_get(hass)
-    for ent in er.async_entries_for_config_entry(ent_reg, entry.entry_id):
-        if ent.unique_id.endswith("_max_radius") and ent.disabled_by is er.RegistryEntryDisabler.INTEGRATION:
-            ent_reg.async_remove(ent.entity_id)
-    for dev in dr.async_entries_for_config_entry(dev_reg, entry.entry_id):
-        if not er.async_entries_for_device(ent_reg, dev.id, include_disabled_entities=True):
-            dev_reg.async_update_device(dev.id, remove_config_entry_id=entry.entry_id)
+    radii = dict(entry.options.get(CONF_SCANNER_RADII) or {})
+    scanners = entry.runtime_data.coordinator.get_scanners
+    touched: set[str] = set()
+    for ent in list(er.async_entries_for_config_entry(ent_reg, entry.entry_id)):
+        if not ent.unique_id.endswith("_max_radius"):
+            continue
+        value = _entity_number(hass, ent.entity_id)
+        key = ent.unique_id.removesuffix("_max_radius").lower()
+        if value > 0:
+            # Re-key to the scanner's current address when any of its ids matches.
+            for scanner in scanners:
+                if key in _scanner_ids(scanner):
+                    key = scanner.address.lower()
+                    break
+            radii.setdefault(key, value)
+        if ent.device_id:
+            touched.add(ent.device_id)
+        ent_reg.async_remove(ent.entity_id)
+    if radii != (entry.options.get(CONF_SCANNER_RADII) or {}):
+        hass.config_entries.async_update_entry(entry, options={**entry.options, CONF_SCANNER_RADII: radii})
+        entry.runtime_data.coordinator.options[CONF_SCANNER_RADII] = radii
+    for device_id in touched:
+        if not er.async_entries_for_device(ent_reg, device_id, include_disabled_entities=True):
+            dev_reg.async_update_device(device_id, remove_config_entry_id=entry.entry_id)
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: BermudaConfigEntry) -> bool:
@@ -179,7 +225,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: BermudaConfigEntry) -> b
     if not coordinator.last_update_success:
         await on_failure()
 
-    _remove_orphan_radius_entities(hass, entry)
+    _migrate_radius_entities(hass, entry)
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
     # One-shot migration: earlier versions let metadevices fall through to the

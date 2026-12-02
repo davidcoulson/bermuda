@@ -38,6 +38,7 @@ from .const import (
     CONF_MAX_VELOCITY,
     CONF_REF_POWER,
     CONF_RSSI_OFFSETS,
+    CONF_SCANNER_RADII,
     CONF_SAVE_AND_CLOSE,
     CONF_SCANNER_INFO,
     CONF_SCANNERS,
@@ -242,6 +243,7 @@ class BermudaOptionsFlowHandler(OptionsFlowWithConfigEntry):
                 "findmy": "FindMy Accessories (AirTags)",
                 "calibration1_global": "Calibration 1: Global",
                 "calibration2_scanners": "Calibration 2: Scanner RSSI Offsets",
+                "scanner_radius": "Proxy max radius",
                 "scanners": "Scanner Status",
             },
             description_placeholders=messages,
@@ -271,6 +273,26 @@ class BermudaOptionsFlowHandler(OptionsFlowWithConfigEntry):
             menu_options={"init": "Back"},
             description_placeholders={"scanner_table": scanner_table},
         )
+
+    async def async_step_scanner_radius(self, user_input=None):
+        """Per-proxy max detection radius in metres; 0 uses the global max radius."""
+        self.coordinator = self.config_entry.runtime_data.coordinator
+        labels = self._calibration_labels()
+        if user_input is not None:
+            self.options[CONF_SCANNER_RADII] = {
+                address: user_input[labels[address]]
+                for address in self.coordinator.scanner_list
+                if user_input.get(labels[address])
+            }
+            return await self._update_options()
+        saved = {str(k).lower(): v for k, v in (self.options.get(CONF_SCANNER_RADII) or {}).items()}
+        schema = {
+            vol.Optional(labels[address], default=saved.get(address.lower(), 0)): vol.All(
+                vol.Coerce(float), vol.Range(min=0, max=50)
+            )
+            for address in self._scanner_addresses_by_name()
+        }
+        return self.async_show_form(step_id="scanner_radius", data_schema=vol.Schema(schema))
 
     async def async_step_globalopts(self, user_input=None):
         """Handle global options flow."""

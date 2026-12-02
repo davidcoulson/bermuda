@@ -113,6 +113,10 @@
         "menu_options": {
           "init": "Back"
         }
+      },
+      "scanner_radius": {
+        "title": "Proxy max radius",
+        "description": "Metres beyond which a proxy cannot win a device's area. 0 uses the global max radius."
       }
     }
   },
