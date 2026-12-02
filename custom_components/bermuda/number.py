@@ -12,9 +12,10 @@ from homeassistant.components.number import (
 )
 from homeassistant.const import SIGNAL_STRENGTH_DECIBELS_MILLIWATT, EntityCategory, UnitOfLength
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 
-from .const import SIGNAL_DEVICE_NEW, SIGNAL_SCANNERS_CHANGED
+from .const import DOMAIN, SIGNAL_DEVICE_NEW, SIGNAL_SCANNERS_CHANGED
 from .entity import BermudaEntity
 
 if TYPE_CHECKING:
@@ -22,6 +23,14 @@ if TYPE_CHECKING:
 
     from . import BermudaConfigEntry
     from .coordinator import BermudaDataUpdateCoordinator
+
+
+def _radius_entity_wanted(hass: HomeAssistant, scanner) -> bool:
+    """True when a scanner's radius control is already in the registry and enabled (radius in use)."""
+    ent_reg = er.async_get(hass)
+    entity_id = ent_reg.async_get_entity_id("number", DOMAIN, f"{scanner.unique_id}_max_radius")
+    entry = ent_reg.async_get(entity_id) if entity_id else None
+    return entry is not None and not entry.disabled
 
 
 async def async_setup_entry(
@@ -83,6 +92,10 @@ async def async_setup_entry(
             # to the correct device. Skip (not bail) so other ready scanners are
             # still created now; this is retried as scanners become ready.
             if scanner.scanner_awaits_wifi_mac:
+                continue
+            # Only where the user already enabled the control; a disabled one still
+            # creates an empty device per proxy.
+            if not _radius_entity_wanted(hass, scanner):
                 continue
             entities.append(BermudaScannerMaxRadius(coordinator, entry, scanner.address))
             created_scanners.add(scanner.address)

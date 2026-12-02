@@ -18,6 +18,8 @@ from typing import TYPE_CHECKING
 from homeassistant.core import ServiceCall, callback
 from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
 from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.entity_registry import async_migrate_entries
 from homeassistant.helpers.service import async_register_admin_service
@@ -143,6 +145,18 @@ def _clear_marketplace_restart(hass) -> None:
             ir.async_delete_issue(hass, domain, issue_id)
 
 
+def _remove_orphan_radius_entities(hass: HomeAssistant, entry: BermudaConfigEntry) -> None:
+    """Drop integration-disabled scanner radius entities, then detach devices left with no entities."""
+    ent_reg = er.async_get(hass)
+    dev_reg = dr.async_get(hass)
+    for ent in er.async_entries_for_config_entry(ent_reg, entry.entry_id):
+        if ent.unique_id.endswith("_max_radius") and ent.disabled_by is er.RegistryEntryDisabler.INTEGRATION:
+            ent_reg.async_remove(ent.entity_id)
+    for dev in dr.async_entries_for_config_entry(dev_reg, entry.entry_id):
+        if not er.async_entries_for_device(ent_reg, dev.id, include_disabled_entities=True):
+            dev_reg.async_update_device(dev.id, remove_config_entry_id=entry.entry_id)
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: BermudaConfigEntry) -> bool:
     """Set up this integration using UI."""
     _register_reload_code(hass)
@@ -165,6 +179,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: BermudaConfigEntry) -> b
     if not coordinator.last_update_success:
         await on_failure()
 
+    _remove_orphan_radius_entities(hass, entry)
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
     # One-shot migration: earlier versions let metadevices fall through to the
