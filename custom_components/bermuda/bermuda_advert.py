@@ -14,8 +14,8 @@ to the combination of the scanner and the device it is reporting.
 
 from __future__ import annotations
 
-from itertools import islice
 import math
+from itertools import islice
 from typing import TYPE_CHECKING, Final
 
 from bluetooth_data_tools import monotonic_time_coarse
