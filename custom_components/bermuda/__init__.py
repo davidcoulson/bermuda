@@ -18,7 +18,10 @@ from typing import TYPE_CHECKING
 from homeassistant.core import ServiceCall, callback
 from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
 from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import issue_registry as ir
+from homeassistant.helpers import restore_state
 from homeassistant.helpers.entity_registry import async_migrate_entries
 from homeassistant.helpers.service import async_register_admin_service
 from homeassistant.helpers.storage import Store
@@ -27,6 +30,7 @@ from homeassistant.loader import BASE_PRELOAD_PLATFORMS
 from .const import (
     _LOGGER,
     CONF_DEVICES,
+    CONF_SCANNER_RADII,
     DOMAIN,
     FINDMY_STORAGE_KEY,
     FINDMY_STORAGE_VERSION,
@@ -102,9 +106,7 @@ def _register_reload_code(hass: HomeAssistant) -> None:
 
     async def _reload_code_once() -> None:
         # Disabled and ignored entries are never set up, so they are not ours to reload.
-        entries = hass.config_entries.async_entries(
-            DOMAIN, include_ignore=False, include_disabled=False
-        )
+        entries = hass.config_entries.async_entries(DOMAIN, include_ignore=False, include_disabled=False)
         for entry in entries:
             if not await hass.config_entries.async_unload(entry.entry_id):
                 raise HomeAssistantError(f"{DOMAIN} did not unload; restart Home Assistant instead")
@@ -143,6 +145,87 @@ def _clear_marketplace_restart(hass) -> None:
             ir.async_delete_issue(hass, domain, issue_id)
 
 
+def _stored_state(hass: HomeAssistant, entity_id: str):
+    """The restore cache's StoredState for an entity, across HA versions."""
+    data = restore_state.async_get(hass)
+    if hasattr(data, "async_get_stored_state"):
+        return data.async_get_stored_state(entity_id)
+    if hasattr(data, "async_get_stored_states"):
+        return next((s for s in data.async_get_stored_states() if s.state.entity_id == entity_id), None)
+    # HA 2026.11 keeps the cache in last_states_by_entity_id; older builds in last_states.
+    return (getattr(data, "last_states_by_entity_id", None) or getattr(data, "last_states", None) or {}).get(entity_id)
+
+
+def _entity_number(hass: HomeAssistant, entity_id: str) -> float:
+    """Last known value of a number entity: live state, else the restore cache. 0 if none."""
+    candidates = []
+    if (state := hass.states.get(entity_id)) is not None:
+        candidates.append(state.state)
+    if (stored := _stored_state(hass, entity_id)) is not None:
+        candidates.append((stored.extra_data.as_dict() if stored.extra_data else {}).get("native_value"))
+        candidates.append(stored.state.state)
+    for raw in candidates:
+        try:
+            return float(raw)
+        except (TypeError, ValueError):
+            continue
+    return 0
+
+
+def _bermuda_owned_untracked(dev, entry: BermudaConfigEntry) -> bool:
+    """True for a device only Bermuda owns whose address is not a tracked or Private BLE device."""
+    # HA 2026.11 devices have one config_entry_id (config_entries is a deprecated alias).
+    owners = {dev.config_entry_id} if getattr(dev, "config_entry_id", None) else set(getattr(dev, "config_entries", None) or ())
+    if owners != {entry.entry_id}:
+        return False
+    devices = entry.runtime_data.coordinator.devices
+    for domain, ident in dev.identifiers:
+        other = devices.get(ident) if domain == DOMAIN else None
+        if domain != DOMAIN or (other is not None and not other.is_scanner):
+            return False  # foreign identifier (e.g. Private BLE composite) or a tracked device
+    return True
+
+
+def _migrate_radius_entities(hass: HomeAssistant, entry: BermudaConfigEntry) -> None:
+    """
+    Move values of the old per-scanner radius number entities into options, then remove them.
+
+    Options are written first, once, so a failure cannot lose values. Only Bermuda-only,
+    untracked devices whose last entity this removes are then removed.
+    """
+    ent_reg = er.async_get(hass)
+    dev_reg = dr.async_get(hass)
+    radii = dict(entry.options.get(CONF_SCANNER_RADII) or {})
+    scanners = entry.runtime_data.coordinator.get_scanners
+    old = [e for e in er.async_entries_for_config_entry(ent_reg, entry.entry_id) if e.unique_id.endswith("_max_radius")]
+    for ent in old:
+        value = _entity_number(hass, ent.entity_id)
+        if value <= 0:
+            continue
+        key = ent.unique_id.removesuffix("_max_radius").lower()
+        for scanner in scanners:
+            if key in {
+                str(i).lower()
+                for i in (scanner.address, scanner.unique_id, scanner.address_ble_mac, scanner.address_wifi_mac)
+                if i
+            }:
+                key = scanner.address.lower()
+                break
+        radii.setdefault(key, value)
+    if radii != (entry.options.get(CONF_SCANNER_RADII) or {}):
+        hass.config_entries.async_update_entry(entry, options={**entry.options, CONF_SCANNER_RADII: radii})
+        entry.runtime_data.coordinator.options[CONF_SCANNER_RADII] = radii
+    touched = {e.device_id for e in old if e.device_id}
+    for ent in old:
+        ent_reg.async_remove(ent.entity_id)
+    for device_id in touched:
+        dev = dev_reg.async_get(device_id)
+        if dev is None or er.async_entries_for_device(ent_reg, device_id, include_disabled_entities=True):
+            continue
+        if _bermuda_owned_untracked(dev, entry):
+            dev_reg.async_remove_device(device_id)
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: BermudaConfigEntry) -> bool:
     """Set up this integration using UI."""
     _register_reload_code(hass)
@@ -165,6 +248,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: BermudaConfigEntry) -> b
     if not coordinator.last_update_success:
         await on_failure()
 
+    _migrate_radius_entities(hass, entry)
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
     # One-shot migration: earlier versions let metadevices fall through to the

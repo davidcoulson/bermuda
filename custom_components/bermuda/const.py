@@ -298,6 +298,7 @@ DOCS[CONF_REF_POWER] = "Default RSSI for signal at 1 metre."
 CONF_SAVE_AND_CLOSE = "save_and_close"
 CONF_SCANNER_INFO = "scanner_info"
 CONF_RSSI_OFFSETS = "rssi_offsets"
+CONF_SCANNER_RADII = "scanner_max_radii"  # {scanner id: metres}; absent or 0 = global max_area_radius
 # Read Tile IDs over GATT (this fork). Off by default: Private ID Tiles rotate
 # the readable ID together with the address, and a connection makes the Tile
 # rotate on the spot, so probing buys nothing on them.

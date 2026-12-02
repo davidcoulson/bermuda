@@ -447,15 +447,6 @@ def test_prune_devices_keeps_a_scanner_that_is_a_stale_metadevice_source(monkeyp
     assert proxy in coordinator.devices
 
 
-async def test_scanner_max_radius_survives_a_pruned_proxy():
-    from custom_components.bermuda.number import BermudaScannerMaxRadius
-
-    entity = SimpleNamespace(coordinator=SimpleNamespace(devices={}), address="aa:bb:cc:dd:ee:02")
-    entity.async_write_ha_state = MagicMock()
-    assert BermudaScannerMaxRadius.native_value.fget(entity) is None
-    await BermudaScannerMaxRadius.async_set_native_value(entity, 5.0)
-
-
 def test_scanner_list_del_twice_does_not_raise():
     class _Scanner(SimpleNamespace):
         def __hash__(self):
@@ -634,6 +625,7 @@ def test_gather_skips_old_adverts_by_the_scanners_stamps():
     }
     coordinator = SimpleNamespace(
         _refresh_scanners=lambda force=False: None,
+        _apply_scanner_radii=lambda: None,
         _hascanners=[remote, local],
         _get_device=lambda address: scanners.get(address.lower()),
         stamp_last_update_started=100.0,
