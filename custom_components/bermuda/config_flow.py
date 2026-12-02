@@ -58,7 +58,7 @@ from .const import (
     DOMAIN_PRIVATE_BLE_DEVICE,
     NAME,
 )
-from .util import mac_redact, rssi_to_metres, usable_number
+from .util import mac_redact, merge_scanner_radius, rssi_to_metres, scanner_radius_key, usable_number
 
 if TYPE_CHECKING:
     from homeassistant.components.bluetooth import BluetoothServiceInfoBleak
@@ -277,22 +277,27 @@ class BermudaOptionsFlowHandler(OptionsFlowWithConfigEntry):
     async def async_step_scanner_radius(self, user_input=None):
         """Per-proxy max detection radius in metres; 0 uses the global max radius."""
         self.coordinator = self.config_entry.runtime_data.coordinator
-        labels = self._calibration_labels()
+        scanners = {
+            a: self.coordinator.devices[a] for a in self._scanner_addresses_by_name() if a in self.coordinator.devices
+        }
+        radii = dict(self.options.get(CONF_SCANNER_RADII) or {})
         if user_input is not None:
-            self.options[CONF_SCANNER_RADII] = {
-                address: user_input[labels[address]]
-                for address in self.coordinator.scanner_list
-                if user_input.get(labels[address])
-            }
+            # Merge, so overrides of offline scanners (not in the form) survive; 0 clears.
+            for address, value in user_input.items():
+                if address in scanners:
+                    radii = merge_scanner_radius(radii, scanners[address], value)
+            self.options[CONF_SCANNER_RADII] = radii
             return await self._update_options()
-        saved = {str(k).lower(): v for k, v in (self.options.get(CONF_SCANNER_RADII) or {}).items()}
-        schema = {
-            vol.Optional(labels[address], default=saved.get(address.lower(), 0)): vol.All(
+        schema = {}
+        for address, scanner in scanners.items():
+            key = scanner_radius_key(radii, scanner)
+            schema[vol.Optional(address, default=radii[key] if key is not None else 0)] = vol.All(
                 vol.Coerce(float), vol.Range(min=0, max=50)
             )
-            for address in self._scanner_addresses_by_name()
-        }
-        return self.async_show_form(step_id="scanner_radius", data_schema=vol.Schema(schema))
+        table = "\n".join(f"- {s.name}: `{mac_redact(a)}`" for a, s in scanners.items())
+        return self.async_show_form(
+            step_id="scanner_radius", data_schema=vol.Schema(schema), description_placeholders={"proxies": table}
+        )
 
     async def async_step_globalopts(self, user_input=None):
         """Handle global options flow."""

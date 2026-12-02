@@ -206,3 +206,23 @@ def clean_charbuf(instring: str | None) -> str:
     if instring is not None:
         return instring.strip(" \t\r\n\x00").split("\0")[0]
     return ""
+
+
+def scanner_radius_key(radii: dict, scanner) -> str | None:
+    """Key in a {scanner id: metres} map that belongs to this scanner, matching any id it has used."""
+    ids = {
+        str(i).lower()
+        for i in (scanner.address, scanner.unique_id, scanner.address_ble_mac, scanner.address_wifi_mac)
+        if i
+    }
+    return next((k for k in radii if str(k).lower() in ids), None)
+
+
+def merge_scanner_radius(radii: dict, scanner, value: float) -> dict:
+    """Copy of radii with this scanner's radius set (0 clears it), re-keyed to its address."""
+    out = dict(radii)
+    while (key := scanner_radius_key(out, scanner)) is not None:
+        del out[key]
+    if value:
+        out[scanner.address.lower()] = value
+    return out

@@ -111,7 +111,7 @@ from .const import (
     SIGNAL_SCANNERS_CHANGED,
     UPDATE_INTERVAL,
 )
-from .util import mac_explode_formats, mac_norm
+from .util import mac_explode_formats, mac_norm, scanner_radius_key
 
 if TYPE_CHECKING:
     from habluetooth import BluetoothServiceInfoBleak
@@ -978,10 +978,10 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
 
     def _apply_scanner_radii(self):
         """Give each scanner its max radius from options (0 = global); any of its ids may be the key."""
-        radii = {str(k).lower(): v for k, v in (self.options.get(CONF_SCANNER_RADII) or {}).items()}
+        radii = self.options.get(CONF_SCANNER_RADII) or {}
         for scanner in self._scanners:
-            ids = (scanner.address, scanner.unique_id, scanner.address_ble_mac, scanner.address_wifi_mac)
-            scanner.set_max_radius(next((radii[i.lower()] for i in ids if i and i.lower() in radii), 0))
+            key = scanner_radius_key(radii, scanner)
+            scanner.set_max_radius(radii[key] if key is not None else 0)
 
     def _async_gather_advert_data(self):
         """Perform the gathering of backend Bluetooth Data and updating scanners and devices."""
