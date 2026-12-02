@@ -97,10 +97,17 @@ def _register_reload_code(hass: HomeAssistant) -> None:
     async def _reload_code(call: ServiceCall) -> None:
         # A second call during the first one's awaits would evict the caches again and race the setup.
         if hass.data.get("bermuda_reloading"):
-            raise HomeAssistantError(f"{DOMAIN} is already reloading its code")
+            busy = HomeAssistantError(f"{DOMAIN} is already reloading its code")
+            _fire_hot_reload(hass, call.context, False, str(busy))
+            raise busy
         hass.data["bermuda_reloading"] = True
         try:
             await _reload_code_once()
+        except Exception as err:
+            _fire_hot_reload(hass, call.context, False, str(err))
+            raise
+        else:
+            _fire_hot_reload(hass, call.context, True)
         finally:
             hass.data.pop("bermuda_reloading", None)
 
@@ -124,6 +131,17 @@ def _register_reload_code(hass: HomeAssistant) -> None:
             raise HomeAssistantError(f"{DOMAIN} did not set up again for {failed}; see the log")
 
     async_register_admin_service(hass, DOMAIN, "reload_code", _reload_code)
+
+
+def _fire_hot_reload(hass: HomeAssistant, context, ok: bool, error: str | None = None) -> None:
+    """The hot_reload event Sextant, Clowder and UMA also fire after reload_code, so one automation can notify about all.
+
+    version is the code running now (the new module after a reload); previous_version is this
+    function's own module, the code that ran when the action was called.
+    """
+    running = getattr(sys.modules.get(__name__), "_CODE_VERSION", _CODE_VERSION)
+    data = {"domain": DOMAIN, "ok": ok, "version": running, "previous_version": _CODE_VERSION, "error": error}
+    hass.bus.async_fire("hot_reload", data, context=context)
 
 
 _CODE_VERSION = json.loads((Path(__file__).parent / "manifest.json").read_text())["version"]
