@@ -97,6 +97,7 @@ def test_restore_cache_lookup_new_and_old_api():
         SimpleNamespace(async_get_stored_state=lambda eid: stored),
         SimpleNamespace(async_get_stored_states=lambda: [stored]),
         SimpleNamespace(last_states={"number.r": stored}),
+        SimpleNamespace(last_states_by_entity_id={"number.r": stored}),  # HA 2026.11
     ):
         with patch("custom_components.bermuda.restore_state.async_get", return_value=data):
             assert _entity_number(hass, "number.r") == 7.5

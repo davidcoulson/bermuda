@@ -152,7 +152,8 @@ def _stored_state(hass: HomeAssistant, entity_id: str):
         return data.async_get_stored_state(entity_id)
     if hasattr(data, "async_get_stored_states"):
         return next((s for s in data.async_get_stored_states() if s.state.entity_id == entity_id), None)
-    return getattr(data, "last_states", {}).get(entity_id)
+    # HA 2026.11 keeps the cache in last_states_by_entity_id; older builds in last_states.
+    return (getattr(data, "last_states_by_entity_id", None) or getattr(data, "last_states", None) or {}).get(entity_id)
 
 
 def _entity_number(hass: HomeAssistant, entity_id: str) -> float:
@@ -173,7 +174,8 @@ def _entity_number(hass: HomeAssistant, entity_id: str) -> float:
 
 def _bermuda_owned_untracked(dev, entry: BermudaConfigEntry) -> bool:
     """True for a device only Bermuda owns whose address is not a tracked or Private BLE device."""
-    owners = getattr(dev, "config_entries", None) or {getattr(dev, "config_entry_id", None)}
+    # HA 2026.11 devices have one config_entry_id (config_entries is a deprecated alias).
+    owners = {dev.config_entry_id} if getattr(dev, "config_entry_id", None) else set(getattr(dev, "config_entries", None) or ())
     if owners != {entry.entry_id}:
         return False
     devices = entry.runtime_data.coordinator.devices
