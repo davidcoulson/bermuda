@@ -85,15 +85,40 @@ async def test_actions_exist_with_no_entry(hass: HomeAssistant):
     assert "not loaded" in str(err.value)
 
 
-async def test_failed_platform_unload_still_stops_the_writers(
-    hass: HomeAssistant, setup_bermuda_entry: MockConfigEntry
+@pytest.mark.parametrize(
+    ("platforms", "flush"),
+    [
+        (AsyncMock(return_value=False), AsyncMock()),
+        (AsyncMock(side_effect=RuntimeError), AsyncMock()),
+        (AsyncMock(return_value=True), AsyncMock(side_effect=RuntimeError)),
+    ],
+    ids=["platforms-refuse", "platforms-raise", "flush-raises"],
+)
+async def test_failed_unload_still_stops_the_writers(
+    hass: HomeAssistant, setup_bermuda_entry: MockConfigEntry, platforms, flush
 ):
     coordinator = setup_bermuda_entry.runtime_data.coordinator
     with (
-        patch.object(hass.config_entries, "async_unload_platforms", AsyncMock(return_value=False)),
-        patch.object(coordinator, "async_flush_findmy_alignment", AsyncMock(side_effect=RuntimeError)),
+        patch.object(hass.config_entries, "async_unload_platforms", platforms),
+        patch.object(coordinator, "async_flush_findmy_alignment", flush),
         patch.object(coordinator, "async_shutdown_background_writers", AsyncMock()) as shutdown,
     ):
         assert not await hass.config_entries.async_unload(setup_bermuda_entry.entry_id)
     shutdown.assert_awaited_once()
     assert setup_bermuda_entry.state is ConfigEntryState.FAILED_UNLOAD
+
+
+async def test_unload_reports_the_platform_result(hass: HomeAssistant, setup_bermuda_entry: MockConfigEntry):
+    # Cleanup succeeding must not turn a refused platform unload into success.
+    from custom_components.bermuda import async_unload_entry  # noqa: PLC0415
+
+    with patch.object(hass.config_entries, "async_unload_platforms", AsyncMock(return_value=False)):
+        assert await async_unload_entry(hass, setup_bermuda_entry) is False
+
+
+async def test_api_writes_refuse_an_entry_that_is_not_loaded(hass: HomeAssistant, setup_bermuda_entry: MockConfigEntry):
+    from custom_components.bermuda import api  # noqa: PLC0415
+
+    setup_bermuda_entry._async_set_state(hass, ConfigEntryState.FAILED_UNLOAD, None)  # noqa: SLF001
+    assert await api.async_set_options(hass, {}) is None
+    assert api.async_get_options(hass) is not None  # reads still answer

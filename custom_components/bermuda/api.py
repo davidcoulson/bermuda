@@ -96,14 +96,19 @@ SNAPSHOT_FEATURES = frozenset(
 
 
 @callback
-def _entry_and_coordinator(hass: HomeAssistant) -> tuple[Any, BermudaDataUpdateCoordinator] | tuple[None, None]:
-    # A loaded entry first: a retrying one keeps its runtime_data, and must not take the changes.
+def _entry_and_coordinator(
+    hass: HomeAssistant, *, loaded_only: bool = False
+) -> tuple[Any, BermudaDataUpdateCoordinator] | tuple[None, None]:
+    # A loaded entry first. Writers pass loaded_only: a retrying or failed entry keeps its
+    # runtime_data, and must not take changes the actions would refuse (not_loaded).
     found = [
         (entry, coordinator)
         for entry in hass.config_entries.async_entries(DOMAIN)
         if (coordinator := getattr(getattr(entry, "runtime_data", None), "coordinator", None)) is not None
     ]
     found.sort(key=lambda pair: pair[0].state is not ConfigEntryState.LOADED)
+    if loaded_only:
+        found = [pair for pair in found if pair[0].state is ConfigEntryState.LOADED]
     return found[0] if found else (None, None)
 
 
@@ -166,7 +171,7 @@ def async_set_rssi_offsets(
 
     Returns the resulting full map, or None if Bermuda is not set up.
     """
-    entry, coordinator = _entry_and_coordinator(hass)
+    entry, coordinator = _entry_and_coordinator(hass, loaded_only=True)
     if coordinator is None:
         return None
     applied = coordinator.async_apply_rssi_offsets(offsets, merge=merge)
@@ -509,7 +514,7 @@ async def async_set_tracked_devices(hass: HomeAssistant, add=(), remove=()) -> l
     options, which reloads Bermuda the same way the options flow does.
     Returns None if Bermuda is not set up.
     """
-    entry, coordinator = _entry_and_coordinator(hass)
+    entry, coordinator = _entry_and_coordinator(hass, loaded_only=True)
     if entry is None or coordinator is None:
         return None
     current = [str(a).upper() for a in entry.options.get(CONF_DEVICES, [])]
@@ -558,7 +563,7 @@ async def async_add_findmy_accessory(hass: HomeAssistant, accessory_json: str, n
 
     Raises FindMyKeyError on bad input. Returns None if Bermuda is not set up.
     """
-    entry, coordinator = _entry_and_coordinator(hass)
+    entry, coordinator = _entry_and_coordinator(hass, loaded_only=True)
     if entry is None or coordinator is None:
         return None
     accessory = FindMyAccessoryKeys.from_json(accessory_json)
@@ -573,7 +578,7 @@ async def async_add_findmy_accessory(hass: HomeAssistant, accessory_json: str, n
 
 async def async_remove_findmy_accessory(hass: HomeAssistant, address: str) -> bool | None:
     """Remove a FindMy accessory by its metadevice address. None if Bermuda is not set up."""
-    entry, coordinator = _entry_and_coordinator(hass)
+    entry, coordinator = _entry_and_coordinator(hass, loaded_only=True)
     if entry is None or coordinator is None:
         return None
     removed = coordinator.findmy_manager.remove_accessory(address)
@@ -630,7 +635,7 @@ async def async_set_options(hass: HomeAssistant, changes: dict) -> dict | None:
     otherwise); the entry is updated and Bermuda reloads as after the flow.
     Returns the new managed options, or None if Bermuda is not set up.
     """
-    entry, _coordinator = _entry_and_coordinator(hass)
+    entry, _coordinator = _entry_and_coordinator(hass, loaded_only=True)
     if entry is None:
         return None
     unknown = sorted(k for k in changes if k not in MANAGED_OPTIONS)
@@ -902,7 +907,7 @@ async def async_bind_tile(hass: HomeAssistant, tile_id: str, uid: str) -> dict[s
     unknown Tile or an ID already declared as another Tile's. None if Bermuda
     is not set up.
     """
-    coordinator = async_get_coordinator(hass)
+    _entry, coordinator = _entry_and_coordinator(hass, loaded_only=True)
     manager = getattr(coordinator, "tile_manager", None)
     if manager is None:
         return None
@@ -916,7 +921,7 @@ async def async_bind_tile_address(hass: HomeAssistant, tile_id: str, address: st
     (the user identified it by where it is). Raises ValueError for an unknown
     Tile or address. None if Bermuda is not set up.
     """
-    coordinator = async_get_coordinator(hass)
+    _entry, coordinator = _entry_and_coordinator(hass, loaded_only=True)
     manager = getattr(coordinator, "tile_manager", None)
     if manager is None:
         return None

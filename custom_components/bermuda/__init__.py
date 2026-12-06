@@ -130,9 +130,11 @@ def _register_reload_code(hass: HomeAssistant) -> None:
             msg = f"{DOMAIN} is unloaded: the new code did not load ({err}). Fix it and call {DOMAIN}.reload_code again"
             raise HomeAssistantError(msg) from err
         # async_setup does not run again, so the new code registers its actions here, entries or not.
+        # getattr: a rollback to older code may not have these (its entry setup registers them).
         new = sys.modules[__name__]
-        new._register_reload_code(hass)  # noqa: SLF001
-        new.async_register_services(hass)
+        for register in ("_register_reload_code", "async_register_services"):
+            if (fn := getattr(new, register, None)) is not None:
+                fn(hass)
         failed = [e.title for e in entries if not await hass.config_entries.async_setup(e.entry_id)]
         if failed:
             msg = f"{DOMAIN} did not set up again for {failed}; see the log"
@@ -267,6 +269,9 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
 
 async def async_setup_entry(hass: HomeAssistant, entry: BermudaConfigEntry) -> bool:
     """Set up this integration using UI."""
+    # Again here: an older release's reload_code handler imports this code and only runs entry setup.
+    _register_reload_code(hass)
+    async_register_services(hass)
     if hass.data.get(DOMAIN) is None:
         _LOGGER.info(STARTUP_MESSAGE)
     coordinator = BermudaDataUpdateCoordinator(hass, entry)
@@ -390,15 +395,16 @@ async def async_unload_entry(hass: HomeAssistant, entry: BermudaConfigEntry) -> 
     """Handle removal of an entry."""
     # Platforms first, so no entity writes after the writers stop. Stop them even if that
     # fails: the entry is then FAILED_UNLOAD, and a removal must not see its stores rewritten.
-    unloaded = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
-    data = getattr(entry, "runtime_data", None)
-    if data is not None:
-        try:
-            # Alignment is throttled, so a dirty value may have no pending write behind it.
-            await data.coordinator.async_flush_findmy_alignment()
-        finally:
-            await data.coordinator.async_shutdown_background_writers()
-    return unloaded
+    try:
+        return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    finally:
+        data = getattr(entry, "runtime_data", None)
+        if data is not None:
+            try:
+                # Alignment is throttled, so a dirty value may have no pending write behind it.
+                await data.coordinator.async_flush_findmy_alignment()
+            finally:
+                await data.coordinator.async_shutdown_background_writers()
 
 
 async def async_remove_entry(hass: HomeAssistant, entry: BermudaConfigEntry) -> None:
