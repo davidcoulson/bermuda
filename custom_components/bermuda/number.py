@@ -17,6 +17,9 @@ from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from .const import SIGNAL_DEVICE_NEW
 from .entity import BermudaEntity
 
+# Coordinator-backed: entities never poll on their own, so no update limit.
+PARALLEL_UPDATES = 0
+
 if TYPE_CHECKING:
     from homeassistant.helpers.entity_platform import AddEntitiesCallback
 

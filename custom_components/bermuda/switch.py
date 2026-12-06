@@ -7,6 +7,9 @@ from homeassistant.components.switch import SwitchEntity
 from .const import DEFAULT_NAME, ICON, SWITCH
 from .entity import BermudaEntity
 
+# Coordinator-backed: entities never poll on their own, so no update limit.
+PARALLEL_UPDATES = 0
+
 # from .const import DOMAIN
 
 

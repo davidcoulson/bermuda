@@ -7,6 +7,9 @@ from homeassistant.components.binary_sensor import BinarySensorEntity
 from .const import BINARY_SENSOR, BINARY_SENSOR_DEVICE_CLASS, DEFAULT_NAME
 from .entity import BermudaEntity
 
+# Coordinator-backed: entities never poll on their own, so no update limit.
+PARALLEL_UPDATES = 0
+
 # from .const import DOMAIN
 
 

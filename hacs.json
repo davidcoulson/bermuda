@@ -1,8 +1,7 @@
 {
   "name": "Bermuda BLE Trilateration",
   "hacs": "1.6.0",
-  "homeassistant": "2025.3",
-  "render_readme": true,
+  "homeassistant": "2026.3.0",
   "zip_release": true,
   "filename": "bermuda.zip",
   "hide_default_branch": true

@@ -39,13 +39,14 @@ from .const import (
     TILE_STORAGE_KEY,
     TILE_STORAGE_VERSION,
 )
-from .coordinator import BermudaDataUpdateCoordinator
+from .coordinator import BermudaDataUpdateCoordinator, async_register_services
 from .util import mac_math_offset, mac_norm
 
 if TYPE_CHECKING:
     from homeassistant.config_entries import ConfigEntry
     from homeassistant.core import HomeAssistant
     from homeassistant.helpers.device_registry import DeviceEntry
+    from homeassistant.helpers.typing import ConfigType
 
 type BermudaConfigEntry = ConfigEntry[BermudaData]
 
@@ -61,7 +62,8 @@ CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
 
 def _import_code(package: str) -> None:
-    """Import the new code in the import executor, not the event loop.
+    """
+    Import the new code in the import executor, not the event loop.
 
     After an unload HA still lists "<domain>.<platform>" as loaded, so it
     would import the new modules in the event loop (and warn about it);
@@ -75,7 +77,8 @@ def _import_code(package: str) -> None:
 
 
 def _forget_code(hass: HomeAssistant, package: str, domain: str) -> None:
-    """Drop a package's modules so the next setup imports them from disk again.
+    """
+    Drop a package's modules so the next setup imports them from disk again.
 
     Home Assistant keeps its own copy of each imported integration module
     (loader.py: hass.data["components"], keyed "<domain>" and
@@ -98,16 +101,16 @@ def _register_reload_code(hass: HomeAssistant) -> None:
         # A second call during the first one's awaits would evict the caches again and race the setup.
         if hass.data.get("bermuda_reloading"):
             busy = HomeAssistantError(f"{DOMAIN} is already reloading its code")
-            _fire_hot_reload(hass, call.context, False, str(busy))
+            _fire_hot_reload(hass, call.context, ok=False, error=str(busy))
             raise busy
         hass.data["bermuda_reloading"] = True
         try:
             await _reload_code_once()
         except Exception as err:
-            _fire_hot_reload(hass, call.context, False, str(err))
+            _fire_hot_reload(hass, call.context, ok=False, error=str(err))
             raise
         else:
-            _fire_hot_reload(hass, call.context, True)
+            _fire_hot_reload(hass, call.context, ok=True)
         finally:
             hass.data.pop("bermuda_reloading", None)
 
@@ -116,25 +119,33 @@ def _register_reload_code(hass: HomeAssistant) -> None:
         entries = hass.config_entries.async_entries(DOMAIN, include_ignore=False, include_disabled=False)
         for entry in entries:
             if not await hass.config_entries.async_unload(entry.entry_id):
-                raise HomeAssistantError(f"{DOMAIN} did not unload; restart Home Assistant instead")
+                msg = f"{DOMAIN} did not unload; restart Home Assistant instead"
+                raise HomeAssistantError(msg)
         _forget_code(hass, __name__, DOMAIN)
         try:
-            # Bermuda has no async_setup: importing is the check for a syntax error.
+            # Importing is the check for a syntax error.
             await hass.async_add_import_executor_job(_import_code, __name__)
         except Exception as err:
             # This handler stays registered, so the action works again once the code is fixed.
-            raise HomeAssistantError(
-                f"{DOMAIN} is unloaded: the new code did not load ({err}). Fix it and call {DOMAIN}.reload_code again"
-            ) from err
+            msg = f"{DOMAIN} is unloaded: the new code did not load ({err}). Fix it and call {DOMAIN}.reload_code again"
+            raise HomeAssistantError(msg) from err
+        # async_setup does not run again, so the new code registers its actions here, entries or not.
+        # getattr: a rollback to older code may not have these (its entry setup registers them).
+        new = sys.modules[__name__]
+        for register in ("_register_reload_code", "async_register_services"):
+            if (fn := getattr(new, register, None)) is not None:
+                fn(hass)
         failed = [e.title for e in entries if not await hass.config_entries.async_setup(e.entry_id)]
         if failed:
-            raise HomeAssistantError(f"{DOMAIN} did not set up again for {failed}; see the log")
+            msg = f"{DOMAIN} did not set up again for {failed}; see the log"
+            raise HomeAssistantError(msg)
 
     async_register_admin_service(hass, DOMAIN, "reload_code", _reload_code)
 
 
-def _fire_hot_reload(hass: HomeAssistant, context, ok: bool, error: str | None = None) -> None:
-    """The hot_reload event Sextant, Clowder and UMA also fire after reload_code, so one automation can notify about all.
+def _fire_hot_reload(hass: HomeAssistant, context, *, ok: bool, error: str | None = None) -> None:
+    """
+    The hot_reload event Sextant, Clowder and UMA also fire after reload_code, so one automation can notify about all.
 
     version is the code running now (the new module after a reload); previous_version is this
     function's own module, the code that ran when the action was called.
@@ -148,7 +159,8 @@ _CODE_VERSION = json.loads((Path(__file__).parent / "manifest.json").read_text()
 
 
 def _clear_marketplace_restart(hass) -> None:
-    """Drop Marketplace's "restart to finish the update" repair for the running Bermuda version.
+    """
+    Drop Marketplace's "restart to finish the update" repair for the running Bermuda version.
 
     Called from entry setup, so it uses the new code's version even when the old handler did
     the reload; a repair for any other version still waits.
@@ -193,7 +205,11 @@ def _entity_number(hass: HomeAssistant, entity_id: str) -> float:
 def _bermuda_owned_untracked(dev, entry: BermudaConfigEntry) -> bool:
     """True for a device only Bermuda owns whose address is not a tracked or Private BLE device."""
     # HA 2026.11 devices have one config_entry_id (config_entries is a deprecated alias).
-    owners = {dev.config_entry_id} if getattr(dev, "config_entry_id", None) else set(getattr(dev, "config_entries", None) or ())
+    owners = (
+        {dev.config_entry_id}
+        if getattr(dev, "config_entry_id", None)
+        else set(getattr(dev, "config_entries", None) or ())
+    )
     if owners != {entry.entry_id}:
         return False
     devices = entry.runtime_data.coordinator.devices
@@ -244,9 +260,18 @@ def _migrate_radius_entities(hass: HomeAssistant, entry: BermudaConfigEntry) -> 
             dev_reg.async_remove_device(device_id)
 
 
+async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
+    """Register the actions once, so they exist (and say why they fail) while no entry is loaded."""
+    _register_reload_code(hass)
+    async_register_services(hass)
+    return True
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: BermudaConfigEntry) -> bool:
     """Set up this integration using UI."""
+    # Again here: an older release's reload_code handler imports this code and only runs entry setup.
     _register_reload_code(hass)
+    async_register_services(hass)
     if hass.data.get(DOMAIN) is None:
         _LOGGER.info(STARTUP_MESSAGE)
     coordinator = BermudaDataUpdateCoordinator(hass, entry)
@@ -368,15 +393,18 @@ async def async_remove_config_entry_device(
 
 async def async_unload_entry(hass: HomeAssistant, entry: BermudaConfigEntry) -> bool:
     """Handle removal of an entry."""
-    # Alignment is throttled, so a dirty value may have no pending write behind
-    # it. Flush before tearing down or a reload silently loses it.
-    coordinator = getattr(entry, "runtime_data", None)
-    if coordinator is not None:
-        await coordinator.coordinator.async_flush_findmy_alignment()
-        await coordinator.coordinator.async_shutdown_background_writers()
-    if unload_result := await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
-        _LOGGER.debug("Unloaded platforms.")
-    return unload_result
+    # Platforms first, so no entity writes after the writers stop. Stop them even if that
+    # fails: the entry is then FAILED_UNLOAD, and a removal must not see its stores rewritten.
+    try:
+        return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    finally:
+        data = getattr(entry, "runtime_data", None)
+        if data is not None:
+            try:
+                # Alignment is throttled, so a dirty value may have no pending write behind it.
+                await data.coordinator.async_flush_findmy_alignment()
+            finally:
+                await data.coordinator.async_shutdown_background_writers()
 
 
 async def async_remove_entry(hass: HomeAssistant, entry: BermudaConfigEntry) -> None:

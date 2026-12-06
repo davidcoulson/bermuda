@@ -131,10 +131,6 @@
     }
   },
   "services": {
-    "reload_code": {
-      "name": "Reload code",
-      "description": "For development. Unloads Bermuda, imports its Python files from disk again and sets it up, so a code change takes effect without restarting Home Assistant. Config flow and manifest changes still need a restart."
-    },
     "dump_devices": {
       "name": "Dump Devices",
       "description": "Returns the internal data structure, optionally limited to the given address(es). Includes the rssi and other info from each scanner",
@@ -152,12 +148,113 @@
           "description": "Set to TRUE to ensure MAC addresses are redacted in output for privacy."
         }
       }
+    },
+    "track_devices": {
+      "name": "Track devices",
+      "description": "Add and/or remove tracked devices without the options flow. Values are addresses, or Tile metadevice ids (TILE_<12 hex>) as listed by list_device_candidates. Bermuda reloads to apply the change.",
+      "fields": {
+        "add": {
+          "name": "Add",
+          "description": "Devices to start tracking."
+        },
+        "remove": {
+          "name": "Remove",
+          "description": "Devices to stop tracking."
+        }
+      }
+    },
+    "list_device_candidates": {
+      "name": "List device candidates",
+      "description": "Every device Bermuda hears that could be tracked but is not yet, with the config_value to pass to track_devices.",
+      "fields": {
+        "max_age": {
+          "name": "Max age",
+          "description": "Skip devices not heard for this many seconds (default 7200)."
+        }
+      }
+    },
+    "add_findmy_accessory": {
+      "name": "Add FindMy accessory",
+      "description": "Add an AirTag or licensed FindMy accessory from its exported key JSON.",
+      "fields": {
+        "accessory_json": {
+          "name": "Accessory JSON",
+          "description": "The accessory's exported key JSON."
+        },
+        "name": {
+          "name": "Name",
+          "description": "Optional name for the accessory."
+        }
+      }
+    },
+    "remove_findmy_accessory": {
+      "name": "Remove FindMy accessory",
+      "description": "Remove a FindMy accessory added with add_findmy_accessory.",
+      "fields": {
+        "address": {
+          "name": "Address",
+          "description": "The accessory's metadevice address (findmy_...)."
+        }
+      }
+    },
+    "set_options": {
+      "name": "Set global options",
+      "description": "Change Bermuda's global options (ref_power, attenuation, max_area_radius, max_velocity, devtracker_nothome_timeout, update_interval, smoothing_samples, create_scanner_entities, track_categories, exclude_devices). Bermuda reloads to apply.",
+      "fields": {
+        "options": {
+          "name": "Options",
+          "description": "The options to change, as a mapping of option name to value."
+        }
+      }
+    },
+    "bind_tile": {
+      "name": "Bind Tile by ID",
+      "description": "Declare which Tile ID (as read over Bluetooth; see the Tile identities in diagnostics or Sextant's Devices page) belongs to a configured Tile. The ID is remembered so every later address rotation is resolved by identity, and the live address carrying it is bound at once.",
+      "fields": {
+        "tile_id": {
+          "name": "Tile",
+          "description": "The configured Tile's metadevice id (TILE_<12 hex>)."
+        },
+        "tile_uid": {
+          "name": "Tile ID",
+          "description": "The 16-hex-character Tile ID read from the tag."
+        }
+      }
+    },
+    "bind_tile_address": {
+      "name": "Bind Tile to an address",
+      "description": "Declare that a configured Tile is the tag currently advertising at this address (you identified it by where it is). Its readings become the Tile's remembered pattern, used to find it again after a rotation.",
+      "fields": {
+        "tile_id": {
+          "name": "Tile",
+          "description": "The configured Tile's metadevice id (TILE_<12 hex>)."
+        },
+        "address": {
+          "name": "Address",
+          "description": "The Tile's current Bluetooth address, as listed among the heard devices."
+        }
+      }
+    },
+    "reload_code": {
+      "name": "Reload code",
+      "description": "For development. Unloads Bermuda, imports its Python files from disk again and sets it up, so a code change takes effect without restarting Home Assistant. Config flow and manifest changes still need a restart."
     }
   },
   "issues": {
     "scanner_without_area": {
       "title": "Some Bluetooth Proxies don't have an AREA",
       "description": "Bermuda requires all bluetooth proxies to have a valid area assigned in order to work correctly. Assign an area by visiting each proxy's device page (via `Devices and Services`), and click the pencil icon in the top-right to assign an area. The following proxies are missing an area assignment:\n\n{scannerlist}"
+    }
+  },
+  "exceptions": {
+    "not_loaded": {
+      "message": "Bermuda is not loaded. Check its integration entry, then try again."
+    },
+    "invalid_findmy_keys": {
+      "message": "Invalid FindMy accessory keys: {error}"
+    },
+    "invalid_input": {
+      "message": "{error}"
     }
   }
 }

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+
+from homeassistant.config_entries import ConfigEntryState
 from unittest.mock import MagicMock
 
 from homeassistant.util import slugify
@@ -18,7 +20,7 @@ from custom_components.bermuda.const import DOMAIN
 
 def _make_hass(coordinator):
     """A hass stand-in whose bermuda config entry carries `coordinator`."""
-    entry = SimpleNamespace(runtime_data=SimpleNamespace(coordinator=coordinator))
+    entry = SimpleNamespace(state=ConfigEntryState.LOADED, runtime_data=SimpleNamespace(coordinator=coordinator))
     return SimpleNamespace(
         config_entries=SimpleNamespace(async_entries=lambda domain: [entry] if domain == DOMAIN else [])
     )
@@ -440,6 +442,7 @@ def _offset_fixture():
         BermudaDataUpdateCoordinator.async_apply_rssi_offsets(coordinator, offsets, merge=merge)
     )
     entry = SimpleNamespace(
+        state=ConfigEntryState.LOADED,
         entry_id="e1",
         options=MappingProxyType({"rssi_offsets": {"aa:aa:aa:aa:aa:02": 2.0}, "attenuation": 3.0}),
         runtime_data=SimpleNamespace(coordinator=coordinator),
@@ -581,6 +584,7 @@ def _mgmt_hass(configured=("AA:AA:AA:AA:AA:01",), devices=None):
     from custom_components.bermuda.const import CONF_DEVICES
 
     entry = SimpleNamespace(
+        state=ConfigEntryState.LOADED,
         options={CONF_DEVICES: list(configured)},
         data={},
         runtime_data=SimpleNamespace(coordinator=SimpleNamespace(devices=devices or {})),
