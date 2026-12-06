@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 from homeassistant.core import Context, HomeAssistant
-from homeassistant.exceptions import Unauthorized
+from homeassistant.exceptions import ServiceValidationError, Unauthorized
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.bermuda.const import DOMAIN
@@ -51,8 +51,21 @@ async def test_admin_and_automation_calls_still_work(
         assert isinstance(result, dict)
 
 
-async def test_reload_code_is_admin_only(hass: HomeAssistant, setup_bermuda_entry: MockConfigEntry, hass_read_only_user):
+async def test_reload_code_is_admin_only(
+    hass: HomeAssistant, setup_bermuda_entry: MockConfigEntry, hass_read_only_user
+):
     with pytest.raises(Unauthorized):
         await hass.services.async_call(
             DOMAIN, "reload_code", {}, blocking=True, context=Context(user_id=hass_read_only_user.id)
         )
+
+
+async def test_actions_stay_registered_and_refuse_while_unloaded(
+    hass: HomeAssistant, setup_bermuda_entry: MockConfigEntry
+):
+    # Registered in async_setup: an unloaded entry leaves them in place, failing with a clear error.
+    assert await hass.config_entries.async_unload(setup_bermuda_entry.entry_id)
+    assert set(hass.services.async_services_for_domain(DOMAIN)) == set(CALLS)
+    with pytest.raises(ServiceValidationError) as err:
+        await hass.services.async_call(DOMAIN, "list_device_candidates", {}, blocking=True, return_response=True)
+    assert err.value.translation_key == "not_loaded"

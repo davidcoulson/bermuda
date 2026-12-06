@@ -15,6 +15,7 @@ from bluetooth_data_tools import monotonic_time_coarse
 from habluetooth import BaseHaScanner
 from homeassistant.components import bluetooth
 from homeassistant.components.bluetooth.api import _get_manager
+from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import MAJOR_VERSION as HA_VERSION_MAJ
 from homeassistant.const import MINOR_VERSION as HA_VERSION_MIN
 from homeassistant.const import Platform
@@ -26,7 +27,7 @@ from homeassistant.core import (
     SupportsResponse,
     callback,
 )
-from homeassistant.exceptions import HomeAssistantError, Unauthorized
+from homeassistant.exceptions import ServiceValidationError, Unauthorized
 from homeassistant.helpers import (
     area_registry as ar,
 )
@@ -365,92 +366,6 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
 
         self.devices: dict[str, BermudaDevice] = {}
         # self.updaters: dict[str, BermudaPBDUCoordinator] = {}
-
-        # Device management without the options flow (see api.py): what a
-        # front end such as Sextant, or an automation, needs to add trackers,
-        # FindMy accessories and change global options.
-        #
-        # Home Assistant lets any signed-in user call any ordinary service, so
-        # these are admin services: a call made by a person must come from an
-        # administrator, while automations and scripts carry no user and still
-        # work.
-        async_register_admin_service(
-            hass,
-            DOMAIN,
-            "track_devices",
-            self.service_track_devices,
-            vol.Schema(
-                {
-                    vol.Optional("add", default=[]): vol.All(cv.ensure_list, [cv.string]),
-                    vol.Optional("remove", default=[]): vol.All(cv.ensure_list, [cv.string]),
-                }
-            ),
-            SupportsResponse.OPTIONAL,
-        )
-        async_register_admin_service(
-            hass,
-            DOMAIN,
-            "list_device_candidates",
-            self.service_list_device_candidates,
-            vol.Schema({vol.Optional("max_age", default=7200): vol.Coerce(float)}),
-            SupportsResponse.ONLY,
-        )
-        async_register_admin_service(
-            hass,
-            DOMAIN,
-            "add_findmy_accessory",
-            self.service_add_findmy_accessory,
-            vol.Schema({vol.Required("accessory_json"): cv.string, vol.Optional("name"): cv.string}),
-            SupportsResponse.OPTIONAL,
-        )
-        async_register_admin_service(
-            hass,
-            DOMAIN,
-            "remove_findmy_accessory",
-            self.service_remove_findmy_accessory,
-            vol.Schema({vol.Required("address"): cv.string}),
-            SupportsResponse.OPTIONAL,
-        )
-        async_register_admin_service(
-            hass,
-            DOMAIN,
-            "set_options",
-            self.service_set_options,
-            vol.Schema({vol.Required("options"): dict}),
-            SupportsResponse.OPTIONAL,
-        )
-        async_register_admin_service(
-            hass,
-            DOMAIN,
-            "bind_tile",
-            self.service_bind_tile,
-            vol.Schema({vol.Required("tile_id"): cv.string, vol.Required("tile_uid"): cv.string}),
-            SupportsResponse.OPTIONAL,
-        )
-        async_register_admin_service(
-            hass,
-            DOMAIN,
-            "bind_tile_address",
-            self.service_bind_tile_address,
-            vol.Schema({vol.Required("tile_id"): cv.string, vol.Required("address"): cv.string}),
-            SupportsResponse.OPTIONAL,
-        )
-
-        # Register the dump_devices service
-        async_register_admin_service(
-            hass,
-            DOMAIN,
-            "dump_devices",
-            self.service_dump_devices,
-            vol.Schema(
-                {
-                    vol.Optional("addresses"): cv.string,
-                    vol.Optional("configured_devices"): cv.boolean,
-                    vol.Optional("redact"): cv.boolean,
-                }
-            ),
-            SupportsResponse.ONLY,
-        )
 
         # Register for newly discovered / changed BLE devices. The callback
         # only seeds update cycles until entities exist, then unregisters
@@ -2172,8 +2087,11 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
         try:
             added = await api.async_add_findmy_accessory(self.hass, call.data["accessory_json"], call.data.get("name"))
         except FindMyKeyError as err:
-            msg = f"Invalid FindMy accessory keys: {err}"
-            raise HomeAssistantError(msg) from err
+            raise ServiceValidationError(
+                translation_domain=DOMAIN,
+                translation_key="invalid_findmy_keys",
+                translation_placeholders={"error": str(err)},
+            ) from err
         return added or {}
 
     async def service_remove_findmy_accessory(self, call: ServiceCall) -> ServiceResponse:
@@ -2186,7 +2104,9 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
         try:
             options = await api.async_set_options(self.hass, dict(call.data["options"]))
         except ValueError as err:
-            raise HomeAssistantError(str(err)) from err
+            raise ServiceValidationError(
+                translation_domain=DOMAIN, translation_key="invalid_input", translation_placeholders={"error": str(err)}
+            ) from err
         return {"options": options or {}}
 
     async def service_bind_tile_address(self, call: ServiceCall) -> ServiceResponse:
@@ -2194,7 +2114,9 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
         try:
             bound = await api.async_bind_tile_address(self.hass, call.data["tile_id"], call.data["address"])
         except ValueError as err:
-            raise HomeAssistantError(str(err)) from err
+            raise ServiceValidationError(
+                translation_domain=DOMAIN, translation_key="invalid_input", translation_placeholders={"error": str(err)}
+            ) from err
         return bound or {}
 
     async def service_bind_tile(self, call: ServiceCall) -> ServiceResponse:
@@ -2202,7 +2124,9 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
         try:
             bound = await api.async_bind_tile(self.hass, call.data["tile_id"], call.data["tile_uid"])
         except ValueError as err:
-            raise HomeAssistantError(str(err)) from err
+            raise ServiceValidationError(
+                translation_domain=DOMAIN, translation_key="invalid_input", translation_placeholders={"error": str(err)}
+            ) from err
         return bound or {}
 
     async def service_dump_devices(self, call: ServiceCall) -> ServiceResponse:  # pylint: disable=unused-argument;
@@ -2361,3 +2285,110 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
             return [self.redact_data(v, False) for v in data]
         else:  # Base Case
             return data
+
+
+def _on_loaded(hass: HomeAssistant, name: str) -> Callable:
+    """
+    A handler that calls service_<name> on the loaded entry's coordinator at call time.
+
+    Looking it up per call keeps the action working across reloads (and reload_code's new
+    modules), and gives a clear error while Bermuda is not loaded instead of a dead coordinator.
+    """
+
+    async def handle(call: ServiceCall) -> ServiceResponse:
+        for entry in hass.config_entries.async_entries(DOMAIN):
+            data = getattr(entry, "runtime_data", None)
+            if entry.state is ConfigEntryState.LOADED and data is not None:
+                return await getattr(data.coordinator, f"service_{name}")(call)
+        raise ServiceValidationError(translation_domain=DOMAIN, translation_key="not_loaded")
+
+    return handle
+
+
+def async_register_services(hass: HomeAssistant) -> None:
+    """Register Bermuda's actions; called from async_setup and again on entry setup."""
+    # Device management without the options flow (see api.py): what a
+    # front end such as Sextant, or an automation, needs to add trackers,
+    # FindMy accessories and change global options.
+    #
+    # Home Assistant lets any signed-in user call any ordinary service, so
+    # these are admin services: a call made by a person must come from an
+    # administrator, while automations and scripts carry no user and still
+    # work.
+    async_register_admin_service(
+        hass,
+        DOMAIN,
+        "track_devices",
+        _on_loaded(hass, "track_devices"),
+        vol.Schema(
+            {
+                vol.Optional("add", default=[]): vol.All(cv.ensure_list, [cv.string]),
+                vol.Optional("remove", default=[]): vol.All(cv.ensure_list, [cv.string]),
+            }
+        ),
+        SupportsResponse.OPTIONAL,
+    )
+    async_register_admin_service(
+        hass,
+        DOMAIN,
+        "list_device_candidates",
+        _on_loaded(hass, "list_device_candidates"),
+        vol.Schema({vol.Optional("max_age", default=7200): vol.Coerce(float)}),
+        SupportsResponse.ONLY,
+    )
+    async_register_admin_service(
+        hass,
+        DOMAIN,
+        "add_findmy_accessory",
+        _on_loaded(hass, "add_findmy_accessory"),
+        vol.Schema({vol.Required("accessory_json"): cv.string, vol.Optional("name"): cv.string}),
+        SupportsResponse.OPTIONAL,
+    )
+    async_register_admin_service(
+        hass,
+        DOMAIN,
+        "remove_findmy_accessory",
+        _on_loaded(hass, "remove_findmy_accessory"),
+        vol.Schema({vol.Required("address"): cv.string}),
+        SupportsResponse.OPTIONAL,
+    )
+    async_register_admin_service(
+        hass,
+        DOMAIN,
+        "set_options",
+        _on_loaded(hass, "set_options"),
+        vol.Schema({vol.Required("options"): dict}),
+        SupportsResponse.OPTIONAL,
+    )
+    async_register_admin_service(
+        hass,
+        DOMAIN,
+        "bind_tile",
+        _on_loaded(hass, "bind_tile"),
+        vol.Schema({vol.Required("tile_id"): cv.string, vol.Required("tile_uid"): cv.string}),
+        SupportsResponse.OPTIONAL,
+    )
+    async_register_admin_service(
+        hass,
+        DOMAIN,
+        "bind_tile_address",
+        _on_loaded(hass, "bind_tile_address"),
+        vol.Schema({vol.Required("tile_id"): cv.string, vol.Required("address"): cv.string}),
+        SupportsResponse.OPTIONAL,
+    )
+
+    # Register the dump_devices service
+    async_register_admin_service(
+        hass,
+        DOMAIN,
+        "dump_devices",
+        _on_loaded(hass, "dump_devices"),
+        vol.Schema(
+            {
+                vol.Optional("addresses"): cv.string,
+                vol.Optional("configured_devices"): cv.boolean,
+                vol.Optional("redact"): cv.boolean,
+            }
+        ),
+        SupportsResponse.ONLY,
+    )

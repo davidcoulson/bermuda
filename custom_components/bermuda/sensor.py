@@ -27,6 +27,9 @@ from .const import (
 )
 from .entity import BermudaEntity, BermudaGlobalEntity
 
+# Coordinator-backed: entities never poll on their own, so no update limit.
+PARALLEL_UPDATES = 0
+
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
