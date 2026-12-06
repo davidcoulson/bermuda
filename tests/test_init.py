@@ -86,6 +86,7 @@ async def test_reload_code_replaces_the_modules(
             ),
             patch("yaml.load", return_value={"uuids": [], "company_identifiers": []}),
         ):
+            before = dict(hass.services.async_services_for_domain(DOMAIN))
             events = []
             hass.bus.async_listen("hot_reload", lambda e: events.append(e.data))
             await hass.services.async_call(DOMAIN, "reload_code", {}, blocking=True)
@@ -99,6 +100,10 @@ async def test_reload_code_replaces_the_modules(
         assert type(setup_bermuda_entry.runtime_data.coordinator) is coordinator_module.BermudaDataUpdateCoordinator
         assert hass.services.has_service(DOMAIN, "reload_code")
         assert hass.services.has_service(DOMAIN, "dump_devices")
+        after = hass.services.async_services_for_domain(DOMAIN)
+        # Every action is registered again by the new code, not left on the old module's handlers.
+        assert set(after) == set(before)
+        assert all(after[name] is not before[name] for name in before)
     finally:
         # Later tests patch by module path, so put the original modules back.
         for name in [n for n in sys.modules if n.startswith("custom_components.bermuda")]:

@@ -31,6 +31,7 @@ from typing import TYPE_CHECKING, Any
 
 import voluptuous as vol
 from bluetooth_data_tools import monotonic_time_coarse
+from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import callback
 from homeassistant.util import slugify
 
@@ -96,12 +97,14 @@ SNAPSHOT_FEATURES = frozenset(
 
 @callback
 def _entry_and_coordinator(hass: HomeAssistant) -> tuple[Any, BermudaDataUpdateCoordinator] | tuple[None, None]:
-    for entry in hass.config_entries.async_entries(DOMAIN):
-        runtime_data = getattr(entry, "runtime_data", None)
-        coordinator = getattr(runtime_data, "coordinator", None)
-        if coordinator is not None:
-            return entry, coordinator
-    return None, None
+    # A loaded entry first: a retrying one keeps its runtime_data, and must not take the changes.
+    found = [
+        (entry, coordinator)
+        for entry in hass.config_entries.async_entries(DOMAIN)
+        if (coordinator := getattr(getattr(entry, "runtime_data", None), "coordinator", None)) is not None
+    ]
+    found.sort(key=lambda pair: pair[0].state is not ConfigEntryState.LOADED)
+    return found[0] if found else (None, None)
 
 
 @callback

@@ -2087,7 +2087,9 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
         try:
             added = await api.async_add_findmy_accessory(self.hass, call.data["accessory_json"], call.data.get("name"))
         except FindMyKeyError as err:
+            msg = f"Invalid FindMy accessory keys: {err}"
             raise ServiceValidationError(
+                msg,
                 translation_domain=DOMAIN,
                 translation_key="invalid_findmy_keys",
                 translation_placeholders={"error": str(err)},
@@ -2104,8 +2106,12 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
         try:
             options = await api.async_set_options(self.hass, dict(call.data["options"]))
         except ValueError as err:
+            # str(err) comes first: after reload_code the translation cache may not have the key yet.
             raise ServiceValidationError(
-                translation_domain=DOMAIN, translation_key="invalid_input", translation_placeholders={"error": str(err)}
+                str(err),
+                translation_domain=DOMAIN,
+                translation_key="invalid_input",
+                translation_placeholders={"error": str(err)},
             ) from err
         return {"options": options or {}}
 
@@ -2114,8 +2120,12 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
         try:
             bound = await api.async_bind_tile_address(self.hass, call.data["tile_id"], call.data["address"])
         except ValueError as err:
+            # str(err) comes first: after reload_code the translation cache may not have the key yet.
             raise ServiceValidationError(
-                translation_domain=DOMAIN, translation_key="invalid_input", translation_placeholders={"error": str(err)}
+                str(err),
+                translation_domain=DOMAIN,
+                translation_key="invalid_input",
+                translation_placeholders={"error": str(err)},
             ) from err
         return bound or {}
 
@@ -2124,8 +2134,12 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
         try:
             bound = await api.async_bind_tile(self.hass, call.data["tile_id"], call.data["tile_uid"])
         except ValueError as err:
+            # str(err) comes first: after reload_code the translation cache may not have the key yet.
             raise ServiceValidationError(
-                translation_domain=DOMAIN, translation_key="invalid_input", translation_placeholders={"error": str(err)}
+                str(err),
+                translation_domain=DOMAIN,
+                translation_key="invalid_input",
+                translation_placeholders={"error": str(err)},
             ) from err
         return bound or {}
 
@@ -2300,7 +2314,8 @@ def _on_loaded(hass: HomeAssistant, name: str) -> Callable:
             data = getattr(entry, "runtime_data", None)
             if entry.state is ConfigEntryState.LOADED and data is not None:
                 return await getattr(data.coordinator, f"service_{name}")(call)
-        raise ServiceValidationError(translation_domain=DOMAIN, translation_key="not_loaded")
+        msg = "Bermuda is not loaded. Check its integration entry, then try again."
+        raise ServiceValidationError(msg, translation_domain=DOMAIN, translation_key="not_loaded")
 
     return handle
 

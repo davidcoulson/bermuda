@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+from unittest.mock import AsyncMock, patch
+
 import pytest
+from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import Context, HomeAssistant
 from homeassistant.exceptions import ServiceValidationError, Unauthorized
+from homeassistant.setup import async_setup_component
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.bermuda.const import DOMAIN
@@ -69,3 +73,27 @@ async def test_actions_stay_registered_and_refuse_while_unloaded(
     with pytest.raises(ServiceValidationError) as err:
         await hass.services.async_call(DOMAIN, "list_device_candidates", {}, blocking=True, return_response=True)
     assert err.value.translation_key == "not_loaded"
+
+
+async def test_actions_exist_with_no_entry(hass: HomeAssistant):
+    # async_setup registers them before any entry exists.
+    assert await async_setup_component(hass, DOMAIN, {})
+    assert set(hass.services.async_services_for_domain(DOMAIN)) == set(CALLS)
+    with pytest.raises(ServiceValidationError) as err:
+        await hass.services.async_call(DOMAIN, "set_options", {"options": {}}, blocking=True, return_response=True)
+    assert err.value.translation_key == "not_loaded"
+    assert "not loaded" in str(err.value)
+
+
+async def test_failed_platform_unload_still_stops_the_writers(
+    hass: HomeAssistant, setup_bermuda_entry: MockConfigEntry
+):
+    coordinator = setup_bermuda_entry.runtime_data.coordinator
+    with (
+        patch.object(hass.config_entries, "async_unload_platforms", AsyncMock(return_value=False)),
+        patch.object(coordinator, "async_flush_findmy_alignment", AsyncMock(side_effect=RuntimeError)),
+        patch.object(coordinator, "async_shutdown_background_writers", AsyncMock()) as shutdown,
+    ):
+        assert not await hass.config_entries.async_unload(setup_bermuda_entry.entry_id)
+    shutdown.assert_awaited_once()
+    assert setup_bermuda_entry.state is ConfigEntryState.FAILED_UNLOAD
