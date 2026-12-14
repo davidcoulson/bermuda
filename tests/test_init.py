@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import importlib
 import io
 import json
@@ -137,6 +138,7 @@ async def test_reload_clears_only_marketplaces_running_version_repairs(hass, mon
             severity=ir.IssueSeverity.WARNING,
             translation_key="x",
         )
+    hass.data[f"{DOMAIN}_hot_reload"] = {"requirements": mod._REQUIREMENTS}
     mod._clear_restart_repairs(hass)
     assert set(ir.async_get(hass).issues) == {
         ("marketplace", "restart_required_3_tags/1.2.4"),
@@ -547,3 +549,161 @@ async def test_a_failed_unload_keeps_listening(hass, loaded_entry):
     with patch.object(hass.config_entries, "async_unload_platforms", refuse):
         assert not await sys.modules[PKG].async_unload_entry(hass, loaded_entry)
     assert "unsub" in hass.data[f"{DOMAIN}_hot_reload"]
+
+
+def _manifest(**changes):
+    """Make the package's manifest.json read back with `changes`, as an update would leave it."""
+    real = Path.read_text
+
+    def read_text(self, *args, **kwargs):
+        text = real(self, *args, **kwargs)
+        if self.name == "manifest.json" and self.parent.name == PKG.rpartition(".")[2]:
+            return json.dumps(json.loads(text) | changes)
+        return text
+
+    return patch.object(Path, "read_text", read_text)
+
+
+async def test_a_rollback_leaves_the_restart_repair(hass, loaded_entry, keep_code):
+    MockConfigEntry(domain=DOMAIN, title="Second", entry_id="second_entry_id").add_to_hass(hass)
+    with patch.object(sys.modules[PKG], "_RUNNING_CODE", "changed"):  # so it is not cleared at once
+        waiting = _repair(hass, sys.modules[PKG]._CODE_VERSION)
+        await hass.async_block_till_done()
+    real_setup = ConfigEntries.async_setup
+
+    async def setup(self, entry_id, *args, **kwargs):
+        if entry_id == "second_entry_id":  # the second entry's setup fails on the new code
+            self.async_get_entry(entry_id)._async_set_state(hass, ConfigEntryState.SETUP_ERROR, "boom")
+            return False
+        return await real_setup(self, entry_id, *args, **kwargs)
+
+    with (
+        patch.object(ConfigEntries, "async_setup", setup),
+        pytest.raises(HomeAssistantError),
+    ):
+        await _call(hass)
+    assert waiting in _repairs(hass)
+
+
+@pytest.mark.parametrize("text", ["{", "[]"])
+def test_an_unreadable_manifest_gives_no_signature(text):
+    real = Path.read_text
+
+    def read_text(self, *args, **kwargs):
+        return text if self.name == "manifest.json" else real(self, *args, **kwargs)
+
+    with patch.object(Path, "read_text", read_text):
+        assert sys.modules[PKG]._code_signature() is None
+        assert sys.modules[PKG]._requirements() is None
+
+
+async def test_a_repair_raised_during_the_check_is_not_cleared(hass, loaded_entry):
+    with patch.object(sys.modules[PKG], "_RUNNING_CODE", "changed"):
+        first = _repair(hass, "1.0.1")
+        await hass.async_block_till_done()
+    late: list[str] = []
+    real = hass.async_add_executor_job
+
+    def job(func, *args):  # a future, as the real one returns
+        return asyncio.ensure_future(run(func, *args))
+
+    async def run(func, *args):
+        result = await real(func, *args)
+        late.append(_repair(hass, "9.9.9"))  # raised while the check ran
+        return result
+
+    with patch.object(hass, "async_add_executor_job", job):
+        await sys.modules[PKG]._async_clear_if_same_code(hass)
+
+    assert _repairs(hass) == set(late)
+    assert first not in _repairs(hass)
+
+
+async def test_changed_requirements_leave_the_restart_repair(hass, loaded_entry):
+    with patch.object(sys.modules[PKG], "_requirements", lambda: ["some-new-package==1.0"]):
+        waiting = _repair(hass, "1.0.1")
+        await hass.async_block_till_done()
+    assert waiting in _repairs(hass)
+
+
+async def test_a_reload_with_new_requirements_leaves_the_restart_repair(hass, loaded_entry, keep_code):
+    with _manifest(version="2.0.0", requirements=["some-new-package==1.0"]):
+        with patch.object(sys.modules[PKG], "_RUNNING_CODE", "changed"):
+            waiting = _repair(hass, "v2.0.0")
+            await hass.async_block_till_done()
+        await _call(hass)
+        assert loaded_entry.state is ConfigEntryState.LOADED
+        assert waiting in _repairs(hass)  # the new package is installed only by a restart
+        # A later entry setup (a retrying one that finally loads) keeps it too.
+        await sys.modules[PKG]._async_setup_entry_done(hass)
+        assert waiting in _repairs(hass)
+
+
+async def test_a_reload_sweeps_a_frontend_only_repair_raised_during_it(hass, loaded_entry, keep_code):
+    real_setup = hass.config_entries.async_setup
+
+    async def setup(entry_id, *args, **kwargs):
+        _repair(hass, "1.0.1")  # raised while the new code is being set up
+        return await real_setup(entry_id, *args, **kwargs)
+
+    with patch.object(hass.config_entries, "async_setup", setup):
+        await _call(hass)
+
+    assert _repairs(hass) == set()
+
+
+async def test_a_check_started_before_a_reload_does_not_clear_during_it(hass, loaded_entry):
+    module = sys.modules[PKG]
+    with patch.object(module, "_RUNNING_CODE", "changed"):
+        waiting = _repair(hass, "1.0.1")
+        await hass.async_block_till_done()
+    real = hass.async_add_executor_job
+
+    def job(func, *args):  # a future, as the real one returns
+        return asyncio.ensure_future(run(func, *args))
+
+    async def run(func, *args):
+        result = await real(func, *args)
+        hass.data[f"{DOMAIN}_reloading"] = True  # a reload begins while the check runs
+        return result
+
+    with patch.object(hass, "async_add_executor_job", job):
+        await module._async_clear_if_same_code(hass)
+    hass.data.pop(f"{DOMAIN}_reloading", None)
+
+    assert waiting in _repairs(hass)
+    assert hass.data[f"{DOMAIN}_hot_reload"].pop("recheck")
+
+
+async def test_a_repair_raised_during_the_reload_is_checked_again(hass, loaded_entry):
+    hass.data[f"{DOMAIN}_reloading"] = True  # as while a reload runs
+    waiting = _repair(hass, "1.0.1")
+    await hass.async_block_till_done()
+    assert waiting in _repairs(hass)  # left to the reload's own check
+    hass.data.pop(f"{DOMAIN}_reloading")
+
+
+async def test_a_repair_raised_during_the_final_check_is_checked_again(hass, loaded_entry, keep_code):
+    real = hass.async_add_executor_job
+    late: list[str] = []
+
+    def job(func, *args):  # a future, as the real one returns
+        return asyncio.ensure_future(run(func, *args))
+
+    async def run(func, *args):
+        result = await real(func, *args)
+        if getattr(func, "__name__", "") == "read" and not late:
+            late.append(_repair(hass, "1.0.1"))  # during the reload's own check
+        return result
+
+    with patch.object(hass, "async_add_executor_job", job):
+        await _call(hass)
+
+    assert _repairs(hass) == set()
+
+
+async def test_a_reload_with_no_entries_to_set_up_still_succeeds(hass, loaded_entry, keep_code):
+    await hass.config_entries.async_set_disabled_by(loaded_entry.entry_id, config_entries.ConfigEntryDisabler.USER)
+    await hass.async_block_till_done()
+    await _call(hass)
+    assert loaded_entry.state is ConfigEntryState.NOT_LOADED
