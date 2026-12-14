@@ -7,6 +7,7 @@ https://github.com/agittins/bermuda
 
 from __future__ import annotations
 
+import contextlib
 import importlib
 import importlib.util
 import json
@@ -15,6 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import ServiceCall, callback
 from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
 from homeassistant.helpers import config_validation as cv
@@ -117,10 +119,29 @@ def _register_reload_code(hass: HomeAssistant) -> None:
     async def _reload_code_once() -> None:
         # Disabled and ignored entries are never set up, so they are not ours to reload.
         entries = hass.config_entries.async_entries(DOMAIN, include_ignore=False, include_disabled=False)
-        for entry in entries:
-            if not await hass.config_entries.async_unload(entry.entry_id):
-                msg = f"{DOMAIN} did not unload; restart Home Assistant instead"
-                raise HomeAssistantError(msg)
+        running = (ConfigEntryState.LOADED, ConfigEntryState.SETUP_RETRY)  # a retry finishes by itself
+        was_running = [e for e in entries if e.state in running]
+        unloaded = []
+        try:
+            for entry in entries:
+                if not await hass.config_entries.async_unload(entry.entry_id):
+                    # Its platforms are torn down one by one and some may be gone already.
+                    msg = f"{DOMAIN}: {entry.title} did not unload and may be partly torn down"
+                    raise HomeAssistantError(msg)  # noqa: TRY301 - the except below handles both ways
+                unloaded.append(entry)
+        except Exception as err:
+            # The old code is still in place: bring back what this call already unloaded.
+            down = []
+            for entry in unloaded:
+                if entry not in was_running:
+                    continue
+                with contextlib.suppress(Exception):  # the state says what happened
+                    await hass.config_entries.async_setup(entry.entry_id)
+                if entry.state not in running:
+                    down.append(entry.title)
+            note = f"; {down} did not set up again either" if down else ""
+            msg = f"{err}{note}; restart Home Assistant"
+            raise HomeAssistantError(msg) from err
         _forget_code(hass, __name__, DOMAIN)
         try:
             # Importing is the check for a syntax error.

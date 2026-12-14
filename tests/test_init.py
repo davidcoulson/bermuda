@@ -146,3 +146,28 @@ def test_code_version_is_the_manifest_version():
     mod = sys.modules["custom_components.bermuda"]
     manifest = json.loads((Path(mod.__file__).parent / "manifest.json").read_text())
     assert mod._CODE_VERSION == manifest["version"]
+
+
+async def test_reload_code_sets_the_earlier_entries_up_again_after_a_refused_unload(
+    hass: HomeAssistant, bypass_get_data, setup_bermuda_entry: MockConfigEntry
+):
+    """One entry that will not unload leaves the old code in place and the others running."""
+    import pytest
+    from homeassistant.exceptions import HomeAssistantError
+
+    refuser = MockConfigEntry(domain=DOMAIN, data=MOCK_CONFIG, entry_id="refuser", title="Refuser")
+    refuser.add_to_hass(hass)
+    old = sys.modules["custom_components.bermuda"]
+    real_unload = hass.config_entries.async_unload
+
+    async def unload(entry_id):
+        return False if entry_id == "refuser" else await real_unload(entry_id)
+
+    with (
+        patch.object(hass.config_entries, "async_entries", return_value=[setup_bermuda_entry, refuser]),
+        patch.object(hass.config_entries, "async_unload", unload),
+        pytest.raises(HomeAssistantError, match="Refuser did not unload"),
+    ):
+        await hass.services.async_call(DOMAIN, "reload_code", {}, blocking=True)
+    assert setup_bermuda_entry.state == ConfigEntryState.LOADED
+    assert sys.modules["custom_components.bermuda"] is old
