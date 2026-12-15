@@ -86,7 +86,7 @@ def test_the_longest_match_wins(coordinator):
 def test_the_longest_match_wins_wherever_it_starts(coordinator):
     """A shorter one that overlaps the start of it must not keep it from being found."""
     coordinator.redactions["1234fedcba"] = "SHORT"
-    assert coordinator.redact(f"1234{IRK}") == "1234fedc::IRK_DEV_4"
+    assert coordinator.redact(f"1234{IRK}") == "SHORTfedc::IRK_DEV_4"
     assert coordinator.redact(f"1234fedcba {IRK} 1234fedcba") == "SHORT fedc::IRK_DEV_4 SHORT"
 
 
@@ -166,3 +166,14 @@ def test_the_list_is_refreshed_once_and_not_read_per_string(coordinator):
     coordinator.redact([f"string {n} aa:bb:cc:dd:ee:01" for n in range(200)])
     assert updates == [1]
     assert coordinator.redactions.reads <= 2
+
+
+def test_an_address_overlapping_another_is_not_left_whole(coordinator):
+    """A compact MAC whose end is the start of an iBeacon uuid must not survive in it."""
+    mac = "aabbccddee01"
+    uuid_starting_01 = "01" + IBEACON[2:]
+    coordinator.redactions[uuid_starting_01] = "UUID_FIX"
+    out = coordinator.redact(f"aabbccddee{uuid_starting_01}")
+    assert mac not in out
+    assert uuid_starting_01 not in out
+    assert out == "aa::SCANNER_1::01UUID_FIX"

@@ -2279,31 +2279,35 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
 
         # Group the redactions by length. There are thousands of them but only a few
         # different lengths, so finding them takes a dict lookup for each length at each
-        # position in a string. Longest first, as some contain others (an iBeacon's
-        # uuid_major_minor and its uuid).
+        # position in a string.
         by_length: dict[int, dict[str, str]] = {}
         for find, fix in self.redactions.items():
             if find:  # an empty string would match everywhere.
                 by_length.setdefault(len(find), {})[find] = fix
-        tables = sorted(by_length.items(), reverse=True)
 
-        def redact_known(datalower: str, start: int = 0) -> str:
-            """Replace every redaction in a lower-cased string, from the start'th table on."""
-            for nextstart, (length, table) in enumerate(tables[start:], start + 1):
-                out: list[str] = []
-                copied = pos = 0
-                while pos + length <= len(datalower):
-                    fix = table.get(datalower[pos : pos + length])
-                    if fix is None:
-                        pos += 1
-                        continue
-                    # What lies between two matches can only hold shorter ones.
-                    out += (redact_known(datalower[copied:pos], nextstart), fix)
-                    copied = pos = pos + length
-                if out:
-                    out.append(redact_known(datalower[copied:], nextstart))
-                    return "".join(out)
-            return datalower
+        def redact_known(datalower: str) -> str:
+            """Replace every redaction in a lower-cased string."""
+            spans = [
+                (pos, pos + length, fix)
+                for length, table in by_length.items()
+                for pos in range(len(datalower) - length + 1)
+                if (fix := table.get(datalower[pos : pos + length])) is not None
+            ]
+            if not spans:
+                return datalower
+            # Earliest first and, of those starting together, longest first, so a match
+            # inside one already taken (an iBeacon's uuid in its uuid_major_minor) is dropped.
+            spans.sort(key=lambda span: (span[0], -span[1]))
+            out: list[str] = []
+            copied = 0
+            for begin, end, fix in spans:
+                if end <= copied:
+                    continue
+                # One overlapping the last is replaced too, or a whole address could survive in it.
+                out += (datalower[copied:begin] if begin >= copied else "", fix)
+                copied = end
+            out.append(datalower[copied:])
+            return "".join(out)
 
         @cache
         def redact_str(text: str) -> str:
