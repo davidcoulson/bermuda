@@ -2303,8 +2303,11 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
             for begin, end, fix in spans:
                 if end <= copied:
                     continue
-                # One overlapping the last is replaced too, or a whole address could survive in it.
-                out += (datalower[copied:begin] if begin >= copied else "", fix)
+                if begin >= copied:
+                    out += (datalower[copied:begin], fix)
+                elif fix != out[-1]:
+                    # One overlapping the last is replaced too, or a whole address could survive in it.
+                    out.append(fix)
                 copied = end
             out.append(datalower[copied:])
             return "".join(out)

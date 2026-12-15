@@ -177,3 +177,10 @@ def test_an_address_overlapping_another_is_not_left_whole(coordinator):
     assert mac not in out
     assert uuid_starting_01 not in out
     assert out == "aa::SCANNER_1::01UUID_FIX"
+
+
+def test_a_run_of_one_address_overlapping_itself_gives_one_replacement(coordinator):
+    """A zero-filled payload must not grow into a replacement per character."""
+    coordinator.redactions["000000000000"] = "ZERO"
+    out = coordinator.redact("ff" + "0" * 5000 + "ff")
+    assert out == "ffZEROff"
