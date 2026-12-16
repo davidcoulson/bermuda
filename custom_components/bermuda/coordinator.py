@@ -140,6 +140,11 @@ MAC_ADDRESS_RE = re.compile(r"^[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}$")
 # How far before the previous cycle's start an advert's stamp may lie and
 # still be handed to process_advertisement again (see _async_gather_advert_data).
 GATHER_STAMP_MARGIN = 0.5
+# A proxy's own beacon is heard by most other proxies several times a minute, and
+# nothing reads it faster than Sextant's ~30 s sampling (60 s max age), so each
+# (beacon, receiving proxy) pair is processed at most this often. Scanner liveness
+# comes from the scanner's own stamp, not from these adverts, so it is unaffected.
+BEACON_MIN_INTERVAL = 5.0
 
 # The device-registry update events worth acting on: a scanner moved to
 # another area or renamed, or connections / identifiers that could make an
@@ -258,6 +263,7 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
         self._hascanners: set[BaseHaScanner] = set()  # Links to the backend scanners
         self._hascanner_timestamps: dict[str, dict[str, float]] = {}  # scanner_address, device_address, stamp
         self._scanner_list: set[str] = set()
+        self._beacon_seen: dict[tuple[str, str], float] = {}  # (receiver, beacon) -> last processed stamp
         self._scanners: set[BermudaDevice] = set()  # Set of all in self.devices that is_scanner=True
         self.irk_manager = BermudaIrkManager()
         self.tile_manager = BermudaTileManager(self)
@@ -942,11 +948,29 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
             # or four times before it aged out.
             cutoff = self.stamp_last_update_started - GATHER_STAMP_MARGIN
 
+            if stamps:
+                # A remote scanner remembers every device it heard for minutes
+                # (~4,700 adverts across 128 proxies, 2026-12-16), and only ~700
+                # of them are new each cycle. Its stamps come from the same store
+                # as its adverts, so walk the stamps and fetch just the new ones,
+                # rather than have habluetooth build every advert into a new dict
+                # each cycle only for us to skip most of it.
+                beacon_seen = self._beacon_seen
+                scanner_address = ha_scanner.source
+                fresh = (
+                    ha_scanner.get_discovered_device_advertisement_data(address)
+                    for address, adstamp in stamps.items()
+                    if adstamp >= cutoff and not self._beacon_throttled(beacon_seen, scanner_address, address, adstamp)
+                )
+            else:
+                fresh = ha_scanner.discovered_devices_and_advertisement_data.values()
+
             # Now go through the scanner's adverts and send them to our device objects.
-            for bledevice, advertisementdata in ha_scanner.discovered_devices_and_advertisement_data.values():
-                if stamps and (adstamp := stamps.get(bledevice.address.upper())) and adstamp < cutoff:
-                    # skip older adverts that should already have been processed
+            for found in fresh:
+                if found is None:
+                    # Expired between the stamps being read and now.
                     continue
+                bledevice, advertisementdata = found
                 if advertisementdata.rssi == -127:
                     # BlueZ is pushing bogus adverts for paired but absent devices.
                     continue
@@ -962,6 +986,21 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
 
         # end of for ha_scanner loop
         return True
+
+    def _beacon_throttled(self, seen: dict, scanner_address: str, address: str, adstamp: float) -> bool:
+        """
+        True when address is a proxy's own beacon already processed for this receiver within BEACON_MIN_INTERVAL.
+
+        Records the stamp when it lets one through. ``seen`` is keyed by (receiver, beacon).
+        """
+        if address.lower() not in self._scanner_list:  # stamps are upper-case, scanner addresses lower
+            return False
+        key = (scanner_address, address)
+        last = seen.get(key)
+        if last is not None and 0 <= adstamp - last < BEACON_MIN_INTERVAL:
+            return True
+        seen[key] = adstamp
+        return False
 
     def prune_devices(self, force_pruning=False):
         """
