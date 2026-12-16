@@ -395,6 +395,17 @@ def test_history_and_path_loss_parameters_ride_along():
     scanner = with_hist["devices"]["aa:bb:cc:dd:ee:ff"]["scanners"]["f1:74:64:00:00:01"]
     assert scanner["history"] == [[-63, 999.0], [-65, 998.0], [-70, 996.5], [-61, 995.0]]
 
+    advert.hist_rssi = [-63, None, -70, -61]   # a missing sample is dropped from both columns
+    cols = async_get_advert_snapshot(hass, tracked_only=True, include_history=True, history_columns=True)
+    scanner = cols["devices"]["aa:bb:cc:dd:ee:ff"]["scanners"]["f1:74:64:00:00:01"]
+    assert "history" not in scanner
+    assert scanner["hist_rssi"] == (-63, -70, -61)
+    assert scanner["hist_stamp"] == (999.0, 996.5, 995.0)
+    from custom_components.bermuda.api import SNAPSHOT_FEATURES
+
+    assert "rssi_history_columns" in SNAPSHOT_FEATURES
+    advert.hist_rssi = [-63, -65, -70, -61]
+
     # A per-device ref_power override wins over the global option.
     advert.ref_power = -59.0
     again = async_get_advert_snapshot(hass, tracked_only=True)
