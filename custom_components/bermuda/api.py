@@ -78,6 +78,14 @@ def _advert_rank(advert) -> tuple[bool, float]:
 #                    per-advert "history" of recent (rssi, stamp) pairs, and every
 #                    advert carries the path-loss parameters Bermuda used
 #                    ("ref_power", "attenuation", "rssi_offset")
+#   rssi_history_columns  async_get_advert_snapshot(..., include_history=True,
+#                    history_columns=True) gives the same samples as two flat
+#                    tuples, "hist_rssi" and "hist_stamp" (newest first), in place
+#                    of "history": two objects per advert instead of one list per
+#                    sample, and tuples of numbers the garbage collector stops
+#                    tracking. A consumer rebuilding the snapshot every few
+#                    seconds otherwise churns enough short-lived lists to set off
+#                    Home Assistant's full collections (~0.35 s loop stalls)
 #   rssi_offsets     async_get_rssi_offsets() / async_set_rssi_offsets(): read and
 #                    write Bermuda's per-scanner rssi offsets, applied live and
 #                    persisted without reloading the entry
@@ -88,6 +96,7 @@ SNAPSHOT_FEATURES = frozenset(
         "tracked_devices",
         "scanners",
         "rssi_history",
+        "rssi_history_columns",
         "rssi_offsets",
         "scanner_ranging",
         "device_management",
@@ -697,6 +706,7 @@ def async_get_advert_snapshot(
     include_empty: bool = False,
     tracked_only: bool = False,
     include_history: bool = False,
+    history_columns: bool = False,
 ) -> dict[str, Any] | None:
     """
     Return a point-in-time snapshot of every device/scanner advertisement.
@@ -708,6 +718,10 @@ def async_get_advert_snapshot(
     `tracked` flag below), skipping the walk over every other device in range;
     a consumer that only ever reads tracked devices should always pass it, as
     that is usually the difference between a dozen devices and several hundred.
+
+    `history_columns` (with `include_history`) gives them instead as two flat
+    tuples, ``"hist_rssi"`` and ``"hist_stamp"``, index-aligned and newest first:
+    no object per sample (feature ``rssi_history_columns``).
 
     `include_history` adds each advert's recent raw samples as
     ``"history": [[rssi, stamp], ...]`` (newest first, at most HIST_RSSI_KEEP_COUNT
@@ -854,11 +868,21 @@ def async_get_advert_snapshot(
                 # Both lists are pushed together (newest first) in
                 # update_advertisement, so zip() pairs each sample with its
                 # own stamp; strict=False tolerates a transient length skew.
-                scanners[advert.scanner_address]["history"] = [
-                    [rssi, stamp]
-                    for rssi, stamp in zip(hist_rssi, hist_stamp, strict=False)
-                    if rssi is not None and stamp
-                ]
+                if history_columns:
+                    # No object per sample (see rssi_history_columns).
+                    rssis, stamps = [], []
+                    for rssi, stamp in zip(hist_rssi, hist_stamp, strict=False):
+                        if rssi is not None and stamp:
+                            rssis.append(rssi)
+                            stamps.append(stamp)
+                    scanners[advert.scanner_address]["hist_rssi"] = tuple(rssis)
+                    scanners[advert.scanner_address]["hist_stamp"] = tuple(stamps)
+                else:
+                    scanners[advert.scanner_address]["history"] = [
+                        [rssi, stamp]
+                        for rssi, stamp in zip(hist_rssi, hist_stamp, strict=False)
+                        if rssi is not None and stamp
+                    ]
 
         devices[address] = {
             "name": device.name,
