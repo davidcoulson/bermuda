@@ -608,6 +608,8 @@ def test_gather_skips_old_adverts_by_the_scanners_stamps():
             k: ble(k) for k in ("11:11:11:11:11:01", "11:11:11:11:11:02", "11:11:11:11:11:03")
         },
     )
+    # A remote scanner's stamps and adverts come from one store: fetch by address.
+    remote.get_discovered_device_advertisement_data = remote.discovered_devices_and_advertisement_data.get
     local = SimpleNamespace(
         source="AA:AA:AA:AA:AA:02",
         discovered_devices_and_advertisement_data={"11:11:11:11:11:04": ble("11:11:11:11:11:04")},
@@ -617,7 +619,7 @@ def test_gather_skips_old_adverts_by_the_scanners_stamps():
         "aa:aa:aa:aa:aa:01": SimpleNamespace(
             is_remote_scanner=True,
             async_as_scanner_update=lambda s: None,
-            stamps={"11:11:11:11:11:01": 50.0, "11:11:11:11:11:02": 99.8},
+            stamps={"11:11:11:11:11:01": 50.0, "11:11:11:11:11:02": 99.8, "11:11:11:11:11:03": 100.5},
         ),
         "aa:aa:aa:aa:aa:02": SimpleNamespace(
             is_remote_scanner=False, async_as_scanner_update=lambda s: None, stamps=None
@@ -633,12 +635,32 @@ def test_gather_skips_old_adverts_by_the_scanners_stamps():
             address=address.lower(), process_advertisement=lambda scanner, ad, a=address: seen.append(a)
         ),
         findmy_manager=SimpleNamespace(check_mac=lambda address: None),
+        _beacon_seen={},
+        _scanner_list=set(),
     )
+    coordinator._beacon_throttled = lambda *a: BermudaDataUpdateCoordinator._beacon_throttled(coordinator, *a)
     BermudaDataUpdateCoordinator._async_gather_advert_data(coordinator)
     # ..:01 is stamped 50 (before the previous cycle began at 100): skipped.
     # ..:02 is stamped 99.8, inside the half-second margin for the coarse
-    # clock: processed. ..:03 unstamped, ..:04 a local adaptor's.
+    # clock: processed. ..:03 is stamped after the cycle began, ..:04 is a local adaptor's.
     assert seen == ["11:11:11:11:11:02", "11:11:11:11:11:03", "11:11:11:11:11:04"]
+
+
+def test_beacon_throttled_limits_a_proxys_own_beacon_per_receiver():
+    """A scanner's own advert is processed once per BEACON_MIN_INTERVAL per
+    receiving scanner; other devices and other receivers are never held back."""
+    from custom_components.bermuda.coordinator import BEACON_MIN_INTERVAL
+
+    c = SimpleNamespace(_scanner_list={"aa:aa:aa:aa:aa:09"})
+    seen = {}
+    throttled = lambda rx, addr, stamp: BermudaDataUpdateCoordinator._beacon_throttled(c, seen, rx, addr, stamp)  # noqa: E731
+    beacon = "AA:AA:AA:AA:AA:09"
+    assert throttled("RX1", beacon, 100.0) is False  # first one goes through
+    assert throttled("RX1", beacon, 100.0 + BEACON_MIN_INTERVAL - 0.1) is True  # too soon
+    assert throttled("RX2", beacon, 101.0) is False  # a different receiver has its own clock
+    assert throttled("RX1", beacon, 100.0 + BEACON_MIN_INTERVAL) is False  # interval elapsed
+    assert throttled("RX1", "11:11:11:11:11:01", 100.0) is False  # not a scanner: never throttled
+    assert throttled("RX1", "11:11:11:11:11:01", 100.1) is False
 
 
 def _ibeacon_coordinator():
