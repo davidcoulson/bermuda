@@ -316,6 +316,20 @@ DOCS[CONF_SMOOTHING_SAMPLES] = (
     " make for slower distance increases. 10 or 20 seems good."
 )
 
+CONF_FAST_SAMPLING_INTERVAL, DEFAULT_FAST_SAMPLING_INTERVAL = "fast_sampling_interval", 0
+DOCS[CONF_FAST_SAMPLING_INTERVAL] = (
+    "Seconds between extra advert collections for tracked devices, between the"
+    " ~1 s distance/area cycles. 0 (default) turns it off. 0.25 takes in up to"
+    " four readings per cycle per device and proxy; see docs/fast-sampling.md."
+)
+
+
+def fast_sampling_scale(options) -> int:
+    """How many readings per UPDATE_INTERVAL the fast collect step can add (1 when it is off)."""
+    interval = (options or {}).get(CONF_FAST_SAMPLING_INTERVAL) or 0
+    return max(1, round(UPDATE_INTERVAL / interval)) if interval > 0 else 1
+
+
 CONF_CREATE_SCANNER_ENTITIES, DEFAULT_CREATE_SCANNER_ENTITIES = "create_scanner_entities", True
 DOCS[CONF_CREATE_SCANNER_ENTITIES] = (
     "Create a per-scanner distance sensor for every tracked device x scanner pair. "

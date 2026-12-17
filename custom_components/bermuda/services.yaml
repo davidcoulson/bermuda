@@ -79,7 +79,7 @@ set_options:
   description: >-
     Change Bermuda's global options (ref_power, attenuation, max_area_radius,
     max_velocity, devtracker_nothome_timeout, update_interval,
-    smoothing_samples, create_scanner_entities, track_categories,
+    smoothing_samples, fast_sampling_interval, create_scanner_entities, track_categories,
     exclude_devices). Bermuda reloads to apply.
   fields:
     options:

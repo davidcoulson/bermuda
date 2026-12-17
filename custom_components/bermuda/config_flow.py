@@ -34,6 +34,7 @@ from .const import (
     CONF_CREATE_SCANNER_ENTITIES,
     CONF_DEVICES,
     CONF_DEVTRACK_TIMEOUT,
+    CONF_FAST_SAMPLING_INTERVAL,
     CONF_MAX_RADIUS,
     CONF_MAX_VELOCITY,
     CONF_REF_POWER,
@@ -48,6 +49,7 @@ from .const import (
     DEFAULT_ATTENUATION,
     DEFAULT_CREATE_SCANNER_ENTITIES,
     DEFAULT_DEVTRACK_TIMEOUT,
+    DEFAULT_FAST_SAMPLING_INTERVAL,
     DEFAULT_MAX_RADIUS,
     DEFAULT_MAX_VELOCITY,
     DEFAULT_REF_POWER,
@@ -329,6 +331,10 @@ class BermudaOptionsFlowHandler(OptionsFlowWithConfigEntry):
                 CONF_SMOOTHING_SAMPLES,
                 default=self.options.get(CONF_SMOOTHING_SAMPLES, DEFAULT_SMOOTHING_SAMPLES),
             ): vol.Coerce(int),
+            vol.Required(
+                CONF_FAST_SAMPLING_INTERVAL,
+                default=self.options.get(CONF_FAST_SAMPLING_INTERVAL, DEFAULT_FAST_SAMPLING_INTERVAL),
+            ): vol.All(vol.Coerce(float), vol.Range(min=0, max=1)),
             vol.Required(
                 CONF_ATTENUATION,
                 default=_attenuation_default(self.options),
