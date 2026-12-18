@@ -49,6 +49,8 @@ from .const import (
     CONF_RSSI_OFFSETS,
     CONFDATA_FINDMY,
     DOMAIN,
+    FAST_SAMPLING_MAX,
+    FAST_SAMPLING_MIN,
 )
 
 if TYPE_CHECKING:
@@ -615,7 +617,9 @@ _MANAGED_OPTION_SCHEMA = vol.Schema(
         vol.Optional("devtracker_nothome_timeout"): vol.All(vol.Coerce(int), vol.Range(min=0)),
         vol.Optional("update_interval"): _POSITIVE_NUMBER,
         vol.Optional("smoothing_samples"): vol.All(vol.Coerce(int), vol.Range(min=1)),
-        vol.Optional("fast_sampling_interval"): vol.All(vol.Coerce(float), vol.Range(min=0, max=1)),
+        vol.Optional("fast_sampling_interval"): vol.All(
+            vol.Coerce(float), vol.Any(vol.In([0.0]), vol.Range(min=FAST_SAMPLING_MIN, max=FAST_SAMPLING_MAX))
+        ),
         vol.Optional("create_scanner_entities"): vol.Coerce(bool),
         vol.Optional("tile_identity_probes"): vol.Coerce(bool),
         vol.Optional("track_categories"): [str],

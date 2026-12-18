@@ -114,6 +114,7 @@ from .const import (
     SIGNAL_DEVICE_NEW,
     SIGNAL_SCANNERS_CHANGED,
     UPDATE_INTERVAL,
+    fast_sampling_interval,
 )
 from .util import mac_explode_formats, mac_norm, scanner_radius_key
 
@@ -395,8 +396,8 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
         # _async_fast_collect). Off (0) by default.
         self._fast_addresses: frozenset[str] = frozenset()
         self._stamp_last_fast: float = 0
-        fast_interval = self.options.get(CONF_FAST_SAMPLING_INTERVAL) or 0
-        if fast_interval > 0 and self.config_entry is not None:
+        fast_interval = fast_sampling_interval(self.options)
+        if fast_interval and self.config_entry is not None:
             self.config_entry.async_on_unload(
                 async_track_time_interval(
                     hass, self._async_fast_collect, timedelta(seconds=fast_interval), name="Bermuda fast sampling"
@@ -1032,6 +1033,17 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
         nowstamp = monotonic_time_coarse()
         cutoff = self._stamp_last_fast - GATHER_STAMP_MARGIN
         self._stamp_last_fast = nowstamp
+        try:
+            self._fast_collect_scanners(addresses, cutoff)
+        except Exception:  # noqa: BLE001
+            # A timer callback that raises would do so four times a second; say so
+            # now and then and leave the data to the full cycle.
+            _LOGGER_SPAM_LESS.warning(
+                "fast_collect_failed", "Fast sampling step failed; the full update cycle carries on", exc_info=True
+            )
+
+    def _fast_collect_scanners(self, addresses: frozenset[str], cutoff: float) -> None:
+        """The body of _async_fast_collect: walk each proxy's latest adverts for the given addresses."""
         for ha_scanner in self._hascanners:
             # shortcut: habluetooth has no public per-address stamp lookup (only a
             # full copy of every stamp, the cost this step avoids), so read its
@@ -1042,16 +1054,20 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
             scanner_device = self._get_device(ha_scanner.source)
             if scanner_device is None or not scanner_device.is_remote_scanner or scanner_device.stamps is None:
                 continue
+            stamps = scanner_device.stamps
             for address in addresses:
                 info = infos.get(address)
-                if info is None or info.time < cutoff or info.advertisement.rssi == -127:
+                # Nothing new since the last look (the stamp copy is kept current below).
+                if info is None or info.time < cutoff or info.time <= stamps.get(address, 0):
+                    continue
+                if info.advertisement.rssi == -127:
                     continue
                 device = self._get_device(address)
                 if device is None:
                     continue
                 # update_advertisement reads the stamp from the scanner's copy of
                 # the stamps, taken at the last full cycle; bring it up to date.
-                scanner_device.stamps[address] = info.time
+                stamps[address] = info.time
                 device.process_advertisement(scanner_device, info.advertisement)
 
     def _beacon_throttled(self, seen: dict, scanner_address: str, address: str, adstamp: float) -> bool:

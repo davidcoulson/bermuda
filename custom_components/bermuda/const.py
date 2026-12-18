@@ -322,12 +322,21 @@ DOCS[CONF_FAST_SAMPLING_INTERVAL] = (
     " ~1 s distance/area cycles. 0 (default) turns it off. 0.25 takes in up to"
     " four readings per cycle per device and proxy; see docs/fast-sampling.md."
 )
+# Allowed when on. Below the minimum the timer would hog the event loop; above the
+# maximum it would not add a reading per cycle (the history scale would round to 1).
+FAST_SAMPLING_MIN, FAST_SAMPLING_MAX = 0.1, 0.5
+
+
+def fast_sampling_interval(options) -> float:
+    """The fast collect interval in force: 0 when off, else clamped to the allowed range."""
+    interval = (options or {}).get(CONF_FAST_SAMPLING_INTERVAL) or 0
+    return min(max(interval, FAST_SAMPLING_MIN), FAST_SAMPLING_MAX) if interval > 0 else 0
 
 
 def fast_sampling_scale(options) -> int:
     """How many readings per UPDATE_INTERVAL the fast collect step can add (1 when it is off)."""
-    interval = (options or {}).get(CONF_FAST_SAMPLING_INTERVAL) or 0
-    return max(1, round(UPDATE_INTERVAL / interval)) if interval > 0 else 1
+    interval = fast_sampling_interval(options)
+    return round(UPDATE_INTERVAL / interval) if interval else 1
 
 
 CONF_CREATE_SCANNER_ENTITIES, DEFAULT_CREATE_SCANNER_ENTITIES = "create_scanner_entities", True

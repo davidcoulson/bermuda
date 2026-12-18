@@ -480,14 +480,14 @@ class BermudaAdvert:
             # DEVICE HAS ARRIVED!
             # We have just newly come into range (or we're starting up)
             # accept the new reading as-is.
-            self.rssi_distance = self.rssi_distance_raw
+            self.rssi_distance = self._cycle_reading()
             # And ensure the smoothing history gets a fresh start
 
-            if self.rssi_distance_raw is not None:
+            if self.rssi_distance is not None:
                 # clear tends to be more efficient than re-creating
                 # and might have fewer side-effects.
                 self.hist_distance_by_interval.clear()
-                self.hist_distance_by_interval.append(self.rssi_distance_raw)
+                self.hist_distance_by_interval.append(self.rssi_distance)
 
         elif new_stamp is None and (self.stamp is None or self.stamp < monotonic_time_coarse() - DISTANCE_TIMEOUT):
             # DEVICE IS AWAY!
@@ -524,7 +524,7 @@ class BermudaAdvert:
                         (
                             i
                             for i in range(1, min(len(self.hist_stamp), len(self.hist_distance)))
-                            if velo_newstamp - self.hist_stamp[i] > self.velocity_min_dt
+                            if velo_newstamp - self.hist_stamp[i] >= self.velocity_min_dt
                         ),
                         0,
                     )
@@ -546,7 +546,7 @@ class BermudaAdvert:
                             continue  # Skip this iteration if hist_stamp[i] is None
 
                         delta_t = velo_newstamp - old_stamp
-                        if delta_t <= self.velocity_min_dt:
+                        if delta_t <= 0 or delta_t < self.velocity_min_dt:
                             # Additionally, skip if delta_t is zero or negative
                             # to avoid division by zero
                             continue

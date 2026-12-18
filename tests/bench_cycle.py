@@ -40,7 +40,7 @@ class FakeScanner(BaseHaRemoteScanner):
 
     @property
     def discovered_device_timestamps(self):
-        return self.ts
+        return dict(self.ts)  # habluetooth builds a new dict on every call too
 
     @property
     def discovered_devices_and_advertisement_data(self):
@@ -77,7 +77,7 @@ async def test_bench_cycle(hass, setup_bermuda_entry):
     coordinator.options[CONF_DEVICES] = [d.upper() for d in others[:N_TRACKED]]
     if FAST:
         coordinator.options[CONF_FAST_SAMPLING_INTERVAL] = FAST
-    fast_steps = round(UPDATE_INTERVAL / FAST) - 1 if FAST else 0
+    fast_steps = round(UPDATE_INTERVAL / FAST) if FAST else 0  # the timer runs beside the cycle, not instead of one
     tracked = others[:N_TRACKED]
     scanners = [FakeScanner(_mac("CC:8D:A2", i)) for i in range(N_SCANNERS)]
     devices = others + [s.source.lower() for s in scanners]

@@ -1,6 +1,6 @@
 # Fast sampling
 
-`fast_sampling_interval` (global option, seconds, default `0` = off, range 0-1).
+`fast_sampling_interval` (global option, seconds, default `0` = off; when on, 0.1-0.5).
 With `0.25`, Bermuda collects new adverts for **tracked** devices four times per
 ~1 s update cycle, so more readings reach the smoothing. Off, Bermuda behaves
 exactly as before (checked against `main` in `tests/test_fast_sampling.py`).
@@ -25,20 +25,19 @@ BENCH=1 BENCH_SCANNERS=148 BENCH_DEVICES=1000 BENCH_HEARD_BY=12 BENCH_TRACKED=50
 
 | | 50 tracked | 150 tracked |
 |---|---|---|
-| Full cycle today | 60 ms | 65 ms |
-| of which gather (pulling adverts from every proxy) | 57 ms | 57 ms |
+| Full cycle today | 60 ms | 66 ms |
+| of which gather (pulling adverts from every proxy) | 58 ms | 59 ms |
 | of which metadevices / pruning | 0.8 ms | 0.8 ms |
-| of which distance, smoothing, area (per device) | ~2 ms | ~7 ms |
-| Main-loop time per second today | 57 ms | 62 ms |
-| (a) `UPDATE_INTERVAL` 0.25 s: per second | ~240 ms | ~260 ms |
-| (b) fast collect, one step | 2.6 ms | 7.9 ms |
+| of which distance, smoothing, area (per device) | ~1 ms | ~6 ms |
+| Main-loop time per second today | 57 ms | 63 ms |
+| (a) `UPDATE_INTERVAL` 0.25 s: per second | ~240 ms | ~265 ms |
+| (b) fast collect, one step | 2.6 ms | 7.4 ms |
 | (b) full cycle with fast sampling on | 63 ms | 73 ms |
-| (b) per second (full cycle + 3 steps) | 67 ms (+17 %) | 92 ms (+49 %) |
+| (b) per second (full cycle + 4 steps) | 70 ms (+23 %) | 97 ms (+54 %) |
 
 The fast-step numbers are a worst case: every tracked device re-heard by most
-of its 12 proxies every 250 ms. The fake proxies hand over their stamp dict
-without the copy habluetooth makes, so the real gather (and so today's cycle
-and option a) costs more than shown; the fast step does not use that copy.
+of its 12 proxies every 250 ms. A step that finds nothing new only does the
+dictionary lookups.
 
 ## Options compared
 
@@ -96,6 +95,11 @@ and option a) costs more than shown; the fast step does not use that copy.
   unchanged; `history` / `hist_rssi` carry up to 64 samples instead of 16, so
   Sextant's 15 s median gets more samples and its snapshot payload grows.
 - Local USB adapters give no stamps and are left to the full cycle.
+- Intervals outside 0.1-0.5 s are refused by the options flow and the API
+  (shorter would hog the loop, longer would not add a reading per cycle); a
+  stored value outside it is clamped.
+- An exception inside the fast step is logged (rate-limited) and the step
+  skipped; the full cycle is unaffected.
 
 ## Not verified
 

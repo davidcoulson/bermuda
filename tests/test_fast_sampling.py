@@ -5,6 +5,7 @@ from statistics import median
 from unittest.mock import MagicMock, patch
 
 import pytest
+import voluptuous as vol
 from bleak.backends.device import BLEDevice
 from bleak.backends.scanner import AdvertisementData
 
@@ -197,3 +198,25 @@ async def test_fast_collect_lands_readings_between_cycles(hass, setup_bermuda_en
     assert len(tracked.hist_rssi) == before_tracked + 3
     assert untracked.hist_rssi[0] == -63
     assert len(untracked.hist_rssi) == before_untracked + 1
+
+    # Unchanged adverts are skipped before process_advertisement; a broken store does not escape the timer.
+    with patch.object(BermudaDevice, "process_advertisement") as process:
+        coordinator._async_fast_collect()
+        process.assert_not_called()
+    scanner._previous_service_info[TRACKED] = object()  # an entry habluetooth changed the shape of
+    coordinator._async_fast_collect()
+
+
+@pytest.mark.parametrize(("value", "ok"), [(0, True), (0.25, True), (0.5, True), (0.05, False), (0.7, False)])
+def test_interval_limits(value, ok):
+    """0 or 0.1-0.5 s: shorter would hog the loop, longer would not add a reading per cycle."""
+    from custom_components.bermuda.api import _MANAGED_OPTION_SCHEMA  # noqa: PLC0415
+
+    if ok:
+        assert _MANAGED_OPTION_SCHEMA({CONF_FAST_SAMPLING_INTERVAL: value})
+    else:
+        with pytest.raises(vol.Invalid):
+            _MANAGED_OPTION_SCHEMA({CONF_FAST_SAMPLING_INTERVAL: value})
+    # A value stored before the limits existed is clamped, never a zero-length timer.
+    assert ba.fast_sampling_scale({CONF_FAST_SAMPLING_INTERVAL: 1e-7}) == round(UPDATE_INTERVAL / 0.1)
+    assert ba.fast_sampling_scale({CONF_FAST_SAMPLING_INTERVAL: 0.9}) == 2
