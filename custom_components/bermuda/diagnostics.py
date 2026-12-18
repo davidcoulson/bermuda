@@ -40,4 +40,6 @@ async def async_get_config_entry_diagnostics(hass: HomeAssistant, entry: Bermuda
         ),
         "bt_manager": coordinator.redact_data(bt_diags),
     }
+    if coordinator.packet_listener is not None:  # off: diagnostics as before
+        data["packet_listener"] = coordinator.packet_listener.diagnostics()
     return data

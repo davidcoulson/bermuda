@@ -32,12 +32,14 @@ from .const import (
     DISTANCE_TIMEOUT,
     HIST_KEEP_COUNT,
     HIST_RSSI_KEEP_COUNT,
+    PACKET_STAMP_SLACK,
     TILE_SERVICE_UUIDS,
     UPDATE_INTERVAL,
     fast_sampling_scale,
 )
 
 # from .const import _LOGGER_SPAM_LESS
+from .packet_listener import PacketListener
 from .util import clean_charbuf, rssi_to_metres
 
 if TYPE_CHECKING:
@@ -60,7 +62,7 @@ def advert_is_settled(advert) -> bool:
     exactly as it is, so it returns at once - and BermudaDevice.calculate_data
     does not call it at all (one test, here, for both, so they cannot drift).
     The history lists need no trim either: they only grow alongside a new
-    stamp, in update_advertisement.
+    stamp, in update_advertisement or add_packet.
     """
     return advert.new_stamp is None and advert.rssi_distance is None and not advert.hist_distance_by_interval
 
@@ -97,11 +99,23 @@ class BermudaAdvert:
     # them when it is on. hist_scale multiplies the history list lengths so
     # they cover the same time span; velocity_min_dt stops the velocity gate
     # comparing readings a fraction of a second apart, where RSSI noise alone
-    # looks like a sprint; calc_stamp is the newest stamp the last
-    # calculate_data saw, so it can tell how many readings arrived since.
+    # looks like a sprint; fresh_readings counts the readings since the last
+    # calculate_data (a count, not a stamp: listener packets can share one), and
+    # stays out of dump_devices, which still shows calc_stamp.
     hist_scale: int = 1
     velocity_min_dt: float = 0
     calc_stamp: float = 0
+    fresh_readings: int = 0
+
+    # Packet listener (CONF_PACKET_LISTENER). packet_stamp is the batch time of the
+    # newest reading the listener took (add_packet); packet_until the newest poll stamp
+    # that is still one of the listener's packets (cut short when the listener lets the
+    # pair go, PacketListener._release); meta_stamp the newest stamp whose
+    # advert the poll has read for its other fields since. Class defaults (0) while the
+    # listener is off, so update_advertisement and dump_devices are unchanged.
+    packet_stamp: float = 0
+    packet_until: float = 0
+    meta_stamp: float = 0
 
     def __hash__(self) -> int:
         """The device-mac / scanner mac uniquely identifies a received advertisement pair."""
@@ -147,6 +161,12 @@ class BermudaAdvert:
         self.manufacturer_data: list[dict[int, bytes]] = []
         self.service_data: list[dict[str, bytes]] = []
         self.service_uuids: list[str] = []
+
+        # Packets the listener heard for this pair before the advert existed come first;
+        # the poll's copy of the latest of them then only gives the advert's other fields.
+        listener = getattr(getattr(parent_device, "_coordinator", None), "packet_listener", None)
+        if isinstance(listener, PacketListener):
+            listener.deliver_pending(self)
 
         # Just pass the rest on to update...
         self.update_advertisement(advertisementdata, self.scanner_device)
@@ -208,6 +228,7 @@ class BermudaAdvert:
 
         scanner = self.scanner_device
         new_stamp: float | None = None
+        reading_taken = False
 
         if self.scanner_sends_stamps:
             new_stamp = scanner.async_as_scanner_get_stamp(self.device_address)
@@ -217,13 +238,24 @@ class BermudaAdvert:
                 _LOGGER.debug("Advert from %s for %s lacks stamp, unexpected.", scanner.name, self._device.name)
                 return
 
-            if self.stamp > new_stamp:
+            if self.packet_stamp and new_stamp <= self.meta_stamp:
+                # The poll has read this advert already (the listener's readings make
+                # self.stamp unfit for this test).
+                self.stale_update_count += 1
+                return
+
+            if self.packet_stamp and new_stamp <= self.packet_until:
+                # The packet listener already took this packet's reading (and any before it).
+                # Still read the advert's other fields (names, manufacturer data), once per stamp.
+                reading_taken = True
+
+            elif self.stamp > new_stamp:
                 # The existing stamp is NEWER, bail but complain on the way.
                 self.stale_update_count += 1
                 _LOGGER.debug("Advert from %s for %s is OLDER than last recorded", scanner.name, self._device.name)
                 return
 
-            if self.stamp == new_stamp:
+            elif self.stamp == new_stamp:
                 # We've seen this stamp before. Bail.
                 self.stale_update_count += 1
                 return
@@ -246,38 +278,10 @@ class BermudaAdvert:
             )
             self.scanner_device.last_seen = new_stamp
 
-        if len(self.hist_stamp) == 0 or new_stamp is not None:
+        if not reading_taken and (len(self.hist_stamp) == 0 or new_stamp is not None):
             # this is the first entry or a new one, bring in the new reading
             # and calculate the distance.
-
-            self.rssi = advertisementdata.rssi
-            self.hist_rssi.insert(0, self.rssi)
-
-            self._update_raw_distance(reading_is_new=True)
-
-            # Note: this is not actually the interval between adverts,
-            # but rather a function of our UPDATE_INTERVAL plus the packet
-            # interval. The bluetooth integration does not currently store
-            # interval data, only stamps of the most recent packet.
-            # So it more accurately reflects "How much time passed between
-            # the two last packets we observed" - which should be a multiple
-            # of the true inter-packet interval. For stamps from local bluetooth
-            # adaptors (usb dongles) it reflects "Which update cycle last saw a
-            # different rssi", which will be a multiple of our update interval.
-            if new_stamp is not None and self.stamp is not None:
-                _interval = new_stamp - self.stamp
-            else:
-                _interval = None
-            self.hist_interval.insert(0, _interval)
-
-            self.stamp = new_stamp or 0
-            self.hist_stamp.insert(0, self.stamp)
-            # calculate_data() only runs for tracked devices; bound the lists here too.
-            keep, keep_rssi = HIST_KEEP_COUNT * self.hist_scale, HIST_RSSI_KEEP_COUNT * self.hist_scale
-            del self.hist_rssi[keep_rssi:]
-            del self.hist_stamp[keep_rssi:]
-            del self.hist_interval[keep:]
-            del self.hist_distance[keep:]
+            self._take_reading(advertisementdata.rssi, new_stamp)
 
         # if self.tx_power is not None and scandata.advertisement.tx_power != self.tx_power:
         #     # Not really an erorr, we just don't account for this happening -
@@ -339,8 +343,72 @@ class BermudaAdvert:
         if _want_name_update:
             self._device.make_name()
 
-        # Finally, save the new advert timestamp.
-        self.new_stamp = new_stamp
+        # Finally, save the new advert timestamp (the listener already set it for its reading).
+        if reading_taken:
+            self.meta_stamp = new_stamp
+        else:
+            self.new_stamp = new_stamp
+            if self.packet_stamp:
+                self.meta_stamp = new_stamp or 0
+
+    def _take_reading(self, rssi, new_stamp: float | None) -> None:
+        """Add one rssi reading, heard at new_stamp, to the history lists."""
+        self.rssi = rssi
+        self.hist_rssi.insert(0, self.rssi)
+
+        self._update_raw_distance(reading_is_new=True)
+
+        # Note: this is not actually the interval between adverts,
+        # but rather a function of our UPDATE_INTERVAL plus the packet
+        # interval. The bluetooth integration does not currently store
+        # interval data, only stamps of the most recent packet.
+        # So it more accurately reflects "How much time passed between
+        # the two last packets we observed" - which should be a multiple
+        # of the true inter-packet interval. For stamps from local bluetooth
+        # adaptors (usb dongles) it reflects "Which update cycle last saw a
+        # different rssi", which will be a multiple of our update interval.
+        if new_stamp is not None and self.stamp is not None:
+            _interval = new_stamp - self.stamp
+        else:
+            _interval = None
+        self.hist_interval.insert(0, _interval)
+
+        self.stamp = new_stamp or 0
+        self.hist_stamp.insert(0, self.stamp)
+        if self.hist_scale > 1:
+            self.fresh_readings += 1
+        # calculate_data() only runs for tracked devices; bound the lists here too.
+        keep, keep_rssi = HIST_KEEP_COUNT * self.hist_scale, HIST_RSSI_KEEP_COUNT * self.hist_scale
+        del self.hist_rssi[keep_rssi:]
+        del self.hist_stamp[keep_rssi:]
+        del self.hist_interval[keep:]
+        del self.hist_distance[keep:]
+
+    def add_packet(self, rssi, stamp: float) -> bool:
+        """
+        Take one packet's reading from the packet listener: its rssi, stamped with its batch's arrival.
+
+        Several packets of one batch share a stamp; each is its own reading. The poll later
+        finds the same advert in habluetooth's store and only reads its other fields (see
+        packet_stamp in update_advertisement). False when the reading is not taken.
+        """
+        # Same limits as update_advertisement, and -127 as the coordinator drops it (BlueZ's absent device).
+        if not (isinstance(rssi, int) and -127 < rssi <= 20) or stamp < self.stamp:
+            return False
+        keep = HIST_KEEP_COUNT * self.hist_scale
+        if self.fresh_readings >= keep // 2:
+            # A burst: the cycle's median folds at most half the history, all of it still there.
+            return False
+        if len(self.hist_distance) >= keep and self.hist_stamp[keep - 2] > stamp - self.velocity_min_dt:
+            # This reading would push out the last one old enough for the velocity gate to compare with.
+            return False
+        self.packet_stamp = stamp
+        self.packet_until = stamp + PACKET_STAMP_SLACK
+        if stamp > self.scanner_device.last_seen:
+            self.scanner_device.last_seen = stamp
+        self._take_reading(rssi, stamp)
+        self.new_stamp = stamp
+        return True
 
     def _update_raw_distance(self, reading_is_new=True) -> float:
         """
@@ -415,7 +483,7 @@ class BermudaAdvert:
         from dragging it. Otherwise it is simply the latest raw distance.
         """
         if self.hist_scale > 1:
-            fresh = [d for d, st in zip(self.hist_distance, self.hist_stamp, strict=False) if st > self.calc_stamp]
+            fresh = self.hist_distance[: self.fresh_readings]
             if len(fresh) > 1:
                 return median(fresh)
         return self.rssi_distance_raw
@@ -630,7 +698,8 @@ class BermudaAdvert:
                 self.rssi_distance = raw
 
         if self.hist_scale > 1:
-            self.calc_stamp = self.stamp
+            self.calc_stamp = self.stamp  # not used any more; kept so dump_devices keeps its fields
+            self.fresh_readings = 0
 
         # Trim our history lists
         keep, keep_rssi = HIST_KEEP_COUNT * self.hist_scale, HIST_RSSI_KEEP_COUNT * self.hist_scale
@@ -646,6 +715,8 @@ class BermudaAdvert:
         # linting and typing can catch errors.
         out = {}
         for var, val in vars(self).items():
+            if var == "fresh_readings":
+                continue
             if val == self.options:
                 # skip certain vars that we don't want in the dump output.
                 continue

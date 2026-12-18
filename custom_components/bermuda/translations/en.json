@@ -38,6 +38,7 @@
           "update_interval": "Update Interval - How often (in seconds) to update sensor readings.",
           "smoothing_samples": "Smoothing Samples - how many samples to use for smoothing distance readings.",
           "fast_sampling_interval": "Fast Sampling Interval - seconds between extra advert collections for tracked devices (0 = off).",
+          "packet_listener": "Packet Listener - copy every advert packet ESPHome proxies send for tracked devices.",
           "attenuation": "Attenuation - Environment attenuation factor for distance calculation/calibration.",
           "ref_power": "Reference Power - Default rssi at 1 metre distance, for distance calibration.",
           "configured_devices": "Configured Devices - Select which Bluetooth devices or Beacons to track with Sensors.",
@@ -50,6 +51,7 @@
           "update_interval": "Shortening distances will still trigger immediately, but increasing distances will be rate limited by this to reduce how much your database grows.",
           "smoothing_samples": "How many samples to average distance smoothing. Bigger numbers make for slower distance increases. Shortening distances are not affected. 10 or 20 seems good.",
           "fast_sampling_interval": "0 (default) keeps one reading per second. 0.25 also collects tracked devices' adverts four times a second between distance updates, so devices that advertise faster than once a second give more readings to smooth (median per update), at a small extra CPU cost. Smoothing Samples still counts update cycles.",
+          "packet_listener": "Off by default. Needs Fast Sampling on. Home Assistant keeps only each proxy's latest advert per device, so polling misses packets a newer one replaced; this also takes a copy of every packet an ESPHome proxy sends for a tracked device, stamped as it arrives. If a Home Assistant update changes the ESPHome internals it uses, it logs a warning and polling carries on.",
           "attenuation": "After setting ref_power at 1 metre, adjust attenuation so that other distances read correctly - more or less.",
           "ref_power": "Put your most-common beacon 1 metre (3.28') away from your most-common proxy / scanner. Adjust ref_power until the distance sensor shows a lowest (not average) distance of 1 metre.",
           "create_scanner_entities": "On by default, matching existing behaviour. Each tracked device gets one distance sensor per scanner, so this grows as devices x scanners - potentially thousands of registry entries, even while disabled. Turn off if nothing reads them, such as after switching an integration to Bermuda's direct API. This does not affect the data available to that API."
@@ -201,7 +203,7 @@
     },
     "set_options": {
       "name": "Set global options",
-      "description": "Change Bermuda's global options (ref_power, attenuation, max_area_radius, max_velocity, devtracker_nothome_timeout, update_interval, smoothing_samples, fast_sampling_interval, create_scanner_entities, track_categories, exclude_devices). Bermuda reloads to apply.",
+      "description": "Change Bermuda's global options (ref_power, attenuation, max_area_radius, max_velocity, devtracker_nothome_timeout, update_interval, smoothing_samples, fast_sampling_interval, packet_listener, create_scanner_entities, track_categories, exclude_devices). Bermuda reloads to apply.",
       "fields": {
         "options": {
           "name": "Options",

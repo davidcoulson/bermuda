@@ -346,6 +346,26 @@ def fast_sampling_scale(options) -> int:
     return math.ceil(UPDATE_INTERVAL / interval) + 1 if interval else 1
 
 
+CONF_PACKET_LISTENER, DEFAULT_PACKET_LISTENER = "packet_listener", False
+DOCS[CONF_PACKET_LISTENER] = (
+    "Copy every advert packet ESPHome proxies send for tracked devices into their"
+    " history, instead of only the latest one per poll. Needs fast sampling on;"
+    " off (default) changes nothing. See docs/fast-sampling.md."
+)
+# A poll stamp this close after the listener's newest reading is a packet the listener has
+# already taken: both stamp one batch with the coarse monotonic clock, two handler calls
+# apart, so they differ by a clock tick, or by a garbage-collection pause between the two
+# calls (0.1-0.6 s seen on a big install). The listener sees every batch on the
+# connection, so nothing it missed lands this soon after one it took (a reconnect takes
+# seconds). shortcut: a stall over 1 s between the two handlers would count one packet
+# twice; match on batch identity instead if that is ever seen.
+PACKET_STAMP_SLACK = 1.0
+# Once the listener lets a pair go (PacketListener._release) only habluetooth's copy of
+# its last packet, a clock tick or two later, is still the listener's; anything newer
+# (a reconnected proxy's packets included) is the poll's.
+PACKET_RELEASE_SLACK = 0.02
+
+
 CONF_CREATE_SCANNER_ENTITIES, DEFAULT_CREATE_SCANNER_ENTITIES = "create_scanner_entities", True
 DOCS[CONF_CREATE_SCANNER_ENTITIES] = (
     "Create a per-scanner distance sensor for every tracked device x scanner pair. "

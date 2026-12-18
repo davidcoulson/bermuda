@@ -228,6 +228,7 @@ def test_async_update_data_internal_single_pass_per_device():
         update_metadevices=lambda: None,
         _get_or_create_device=lambda addr: None,
         _seed_configured_devices_done=False,
+        packet_listener=None,
         prune_devices=lambda: None,
         _refresh_area_by_min_distance=MagicMock(),
     )
@@ -258,6 +259,7 @@ def test_async_handle_advert_seeds_updates_only_until_an_entity_listens():
         stamp_last_update=0,
         _async_update_data_internal=MagicMock(),
         _advert_callback_cancel=cancel,
+        packet_listener=None,
     )
     coordinator._cancel_advert_callback = lambda: BermudaDataUpdateCoordinator._cancel_advert_callback(coordinator)
     handle = BermudaDataUpdateCoordinator.async_handle_advert
