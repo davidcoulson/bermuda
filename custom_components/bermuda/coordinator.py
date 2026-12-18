@@ -53,6 +53,7 @@ from homeassistant.helpers.device_registry import (
     EventDeviceRegistryUpdatedData,
 )
 from homeassistant.helpers.dispatcher import async_dispatcher_send
+from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.service import async_register_admin_service
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
@@ -74,6 +75,7 @@ from .const import (
     CONF_ATTENUATION,
     CONF_DEVICES,
     CONF_DEVTRACK_TIMEOUT,
+    CONF_FAST_SAMPLING_INTERVAL,
     CONF_MAX_RADIUS,
     CONF_MAX_VELOCITY,
     CONF_REF_POWER,
@@ -112,6 +114,7 @@ from .const import (
     SIGNAL_DEVICE_NEW,
     SIGNAL_SCANNERS_CHANGED,
     UPDATE_INTERVAL,
+    fast_sampling_interval,
 )
 from .util import mac_explode_formats, mac_norm, scanner_radius_key
 
@@ -366,6 +369,7 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
                     CONF_MAX_VELOCITY,
                     CONF_REF_POWER,
                     CONF_SMOOTHING_SAMPLES,
+                    CONF_FAST_SAMPLING_INTERVAL,
                     CONF_RSSI_OFFSETS,
                     CONF_TILE_PROBES,
                 ):
@@ -386,6 +390,19 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
                 bluetooth.BluetoothScanningMode.ACTIVE,
             )
             self.config_entry.async_on_unload(self._cancel_advert_callback)
+
+        # Fast sampling: between update cycles, a cheap collect step pulls new
+        # adverts for tracked devices into their history (see
+        # _async_fast_collect). Off (0) by default.
+        self._fast_addresses: frozenset[str] = frozenset()
+        self._stamp_last_fast: float = 0
+        fast_interval = fast_sampling_interval(self.options)
+        if fast_interval and self.config_entry is not None:
+            self.config_entry.async_on_unload(
+                async_track_time_interval(
+                    hass, self._async_fast_collect, timedelta(seconds=fast_interval), name="Bermuda fast sampling"
+                )
+            )
 
     @callback
     def _cancel_advert_callback(self) -> None:
@@ -889,6 +906,9 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
             # Device Pruning (only runs periodically)
             self.prune_devices()
 
+            if self.options.get(CONF_FAST_SAMPLING_INTERVAL):
+                self._fast_addresses = self._fast_sample_addresses()
+
         finally:
             # end of async update
             self.update_in_progress = False
@@ -986,6 +1006,69 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
 
         # end of for ha_scanner loop
         return True
+
+    def _fast_sample_addresses(self) -> frozenset[str]:
+        """The upper-case addresses fast sampling collects: tracked devices, and the sources of tracked metadevices."""
+        out = set()
+        for device in self.devices.values():
+            if device.create_sensor:
+                out.update(device.metadevice_sources or (device.address,))
+        return frozenset(address.upper() for address in out)
+
+    @callback
+    def _async_fast_collect(self, _now=None) -> None:
+        """
+        Load adverts heard since the last collect into tracked devices' history, between update cycles.
+
+        habluetooth keeps only each proxy's latest advert per device, so a
+        device that advertises faster than UPDATE_INTERVAL loses the rest to
+        the poll. This step only touches the tracked addresses (not every
+        advert a proxy remembers) and only loads readings: distances,
+        smoothing and areas stay in the full cycle, which folds the extra
+        readings in (BermudaAdvert.calculate_data).
+        """
+        addresses = self._fast_addresses
+        if self.update_in_progress or not addresses:
+            return
+        nowstamp = monotonic_time_coarse()
+        cutoff = self._stamp_last_fast - GATHER_STAMP_MARGIN
+        self._stamp_last_fast = nowstamp
+        try:
+            self._fast_collect_scanners(addresses, cutoff)
+        except Exception:  # noqa: BLE001
+            # A timer callback that raises would do so four times a second; say so
+            # now and then and leave the data to the full cycle.
+            _LOGGER_SPAM_LESS.warning(
+                "fast_collect_failed", "Fast sampling step failed; the full update cycle carries on", exc_info=True
+            )
+
+    def _fast_collect_scanners(self, addresses: frozenset[str], cutoff: float) -> None:
+        """The body of _async_fast_collect: walk each proxy's latest adverts for the given addresses."""
+        for ha_scanner in self._hascanners:
+            # shortcut: habluetooth has no public per-address stamp lookup (only a
+            # full copy of every stamp, the cost this step avoids), so read its
+            # private per-address store; scanners without it are left to the full cycle.
+            infos = getattr(ha_scanner, "_previous_service_info", None)
+            if not infos:
+                continue
+            scanner_device = self._get_device(ha_scanner.source)
+            if scanner_device is None or not scanner_device.is_remote_scanner or scanner_device.stamps is None:
+                continue
+            stamps = scanner_device.stamps
+            for address in addresses:
+                info = infos.get(address)
+                # Nothing new since the last look (the stamp copy is kept current below).
+                if info is None or info.time < cutoff or info.time <= stamps.get(address, 0):
+                    continue
+                if info.advertisement.rssi == -127:
+                    continue
+                device = self._get_device(address)
+                if device is None:
+                    continue
+                # update_advertisement reads the stamp from the scanner's copy of
+                # the stamps, taken at the last full cycle; bring it up to date.
+                stamps[address] = info.time
+                device.process_advertisement(scanner_device, info.advertisement)
 
     def _beacon_throttled(self, seen: dict, scanner_address: str, address: str, adstamp: float) -> bool:
         """

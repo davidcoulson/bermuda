@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from datetime import timedelta
 from enum import Enum
 from typing import Final
@@ -315,6 +316,35 @@ DOCS[CONF_SMOOTHING_SAMPLES] = (
     "How many samples to average distance smoothing. Bigger numbers"
     " make for slower distance increases. 10 or 20 seems good."
 )
+
+CONF_FAST_SAMPLING_INTERVAL, DEFAULT_FAST_SAMPLING_INTERVAL = "fast_sampling_interval", 0
+DOCS[CONF_FAST_SAMPLING_INTERVAL] = (
+    "Seconds between extra advert collections for tracked devices, between the"
+    " ~1 s distance/area cycles. 0 (default) turns it off. 0.25 takes in up to"
+    " four readings per cycle per device and proxy; see docs/fast-sampling.md."
+)
+# Allowed when on. Below the minimum the timer would hog the event loop; above the
+# maximum it would not add a reading per cycle (the history scale would round to 1).
+FAST_SAMPLING_MIN, FAST_SAMPLING_MAX = 0.1, 0.5
+
+
+def fast_sampling_interval(options) -> float:
+    """The fast collect interval in force: 0 when off, else clamped to the allowed range."""
+    interval = (options or {}).get(CONF_FAST_SAMPLING_INTERVAL) or 0
+    return min(max(interval, FAST_SAMPLING_MIN), FAST_SAMPLING_MAX) if interval > 0 else 0
+
+
+def fast_sampling_scale(options) -> int:
+    """
+    How much longer the history lists are kept with fast sampling on (1 when off).
+
+    Readings per UPDATE_INTERVAL: the fast step's, plus the full cycle's own
+    collection, which still runs beside it. So the lists cover at least the
+    same time span as with one reading per cycle.
+    """
+    interval = fast_sampling_interval(options)
+    return math.ceil(UPDATE_INTERVAL / interval) + 1 if interval else 1
+
 
 CONF_CREATE_SCANNER_ENTITIES, DEFAULT_CREATE_SCANNER_ENTITIES = "create_scanner_entities", True
 DOCS[CONF_CREATE_SCANNER_ENTITIES] = (

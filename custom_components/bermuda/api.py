@@ -49,6 +49,8 @@ from .const import (
     CONF_RSSI_OFFSETS,
     CONFDATA_FINDMY,
     DOMAIN,
+    FAST_SAMPLING_MAX,
+    FAST_SAMPLING_MIN,
 )
 
 if TYPE_CHECKING:
@@ -362,6 +364,7 @@ MANAGED_OPTIONS = frozenset(
         "devtracker_nothome_timeout",
         "update_interval",
         "smoothing_samples",
+        "fast_sampling_interval",
         "create_scanner_entities",
         "track_categories",
         "exclude_devices",
@@ -614,6 +617,9 @@ _MANAGED_OPTION_SCHEMA = vol.Schema(
         vol.Optional("devtracker_nothome_timeout"): vol.All(vol.Coerce(int), vol.Range(min=0)),
         vol.Optional("update_interval"): _POSITIVE_NUMBER,
         vol.Optional("smoothing_samples"): vol.All(vol.Coerce(int), vol.Range(min=1)),
+        vol.Optional("fast_sampling_interval"): vol.All(
+            vol.Coerce(float), vol.Any(vol.In([0.0]), vol.Range(min=FAST_SAMPLING_MIN, max=FAST_SAMPLING_MAX))
+        ),
         vol.Optional("create_scanner_entities"): vol.Coerce(bool),
         vol.Optional("tile_identity_probes"): vol.Coerce(bool),
         vol.Optional("track_categories"): [str],
@@ -724,8 +730,8 @@ def async_get_advert_snapshot(
     no object per sample (feature ``rssi_history_columns``).
 
     `include_history` adds each advert's recent raw samples as
-    ``"history": [[rssi, stamp], ...]`` (newest first, at most HIST_RSSI_KEEP_COUNT
-    entries). Bermuda's own ``distance`` is a running-minimum-biased average
+    ``"history": [[rssi, stamp], ...]`` (newest first, at most HIST_RSSI_KEEP_COUNT entries,
+    six times that with fast_sampling_interval 0.25). Bermuda's own ``distance`` is a running-minimum-biased average
     designed for "which scanner is nearest"; a consumer fitting a position
     from several scanners at once may prefer its own, symmetric estimator over
     the raw samples, and needs the same path-loss parameters Bermuda would

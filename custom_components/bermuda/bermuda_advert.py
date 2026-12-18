@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import math
 from itertools import islice
+from statistics import median
 from typing import TYPE_CHECKING, Final
 
 from bluetooth_data_tools import monotonic_time_coarse
@@ -32,6 +33,8 @@ from .const import (
     HIST_KEEP_COUNT,
     HIST_RSSI_KEEP_COUNT,
     TILE_SERVICE_UUIDS,
+    UPDATE_INTERVAL,
+    fast_sampling_scale,
 )
 
 # from .const import _LOGGER_SPAM_LESS
@@ -89,6 +92,17 @@ class BermudaAdvert:
     # every metadevice (iBeacon, Private BLE, FindMy, Tile).
     calc_cycle: int = -1
 
+    # Fast sampling (CONF_FAST_SAMPLING_INTERVAL). Class defaults keep the
+    # dump_devices shape unchanged when it is off; instances only override
+    # them when it is on. hist_scale multiplies the history list lengths so
+    # they cover the same time span; velocity_min_dt stops the velocity gate
+    # comparing readings a fraction of a second apart, where RSSI noise alone
+    # looks like a sprint; calc_stamp is the newest stamp the last
+    # calculate_data saw, so it can tell how many readings arrived since.
+    hist_scale: int = 1
+    velocity_min_dt: float = 0
+    calc_stamp: float = 0
+
     def __hash__(self) -> int:
         """The device-mac / scanner mac uniquely identifies a received advertisement pair."""
         return hash((self.device_address, self.scanner_address))
@@ -126,6 +140,9 @@ class BermudaAdvert:
         self.conf_attenuation = self.options.get(CONF_ATTENUATION)
         self.conf_max_velocity = self.options.get(CONF_MAX_VELOCITY)
         self.conf_smoothing_samples = self.options.get(CONF_SMOOTHING_SAMPLES)
+        if (scale := fast_sampling_scale(self.options)) > 1:
+            self.hist_scale = scale
+            self.velocity_min_dt = UPDATE_INTERVAL
         self.local_name: list[tuple[str, bytes]] = []
         self.manufacturer_data: list[dict[int, bytes]] = []
         self.service_data: list[dict[str, bytes]] = []
@@ -256,10 +273,11 @@ class BermudaAdvert:
             self.stamp = new_stamp or 0
             self.hist_stamp.insert(0, self.stamp)
             # calculate_data() only runs for tracked devices; bound the lists here too.
-            del self.hist_rssi[HIST_RSSI_KEEP_COUNT:]
-            del self.hist_stamp[HIST_RSSI_KEEP_COUNT:]
-            del self.hist_interval[HIST_KEEP_COUNT:]
-            del self.hist_distance[HIST_KEEP_COUNT:]
+            keep, keep_rssi = HIST_KEEP_COUNT * self.hist_scale, HIST_RSSI_KEEP_COUNT * self.hist_scale
+            del self.hist_rssi[keep_rssi:]
+            del self.hist_stamp[keep_rssi:]
+            del self.hist_interval[keep:]
+            del self.hist_distance[keep:]
 
         # if self.tx_power is not None and scandata.advertisement.tx_power != self.tx_power:
         #     # Not really an erorr, we just don't account for this happening -
@@ -387,6 +405,21 @@ class BermudaAdvert:
             return self._update_raw_distance(False)
         return self.rssi_distance_raw
 
+    def _cycle_reading(self) -> float:
+        """
+        The one distance this cycle adds to the smoothing history.
+
+        Fast sampling may have brought in several readings since the last
+        cycle. They are folded into one entry, so the smoothing window stays
+        conf_smoothing_samples cycles long; the median keeps one reflection
+        from dragging it. Otherwise it is simply the latest raw distance.
+        """
+        if self.hist_scale > 1:
+            fresh = [d for d, st in zip(self.hist_distance, self.hist_stamp, strict=False) if st > self.calc_stamp]
+            if len(fresh) > 1:
+                return median(fresh)
+        return self.rssi_distance_raw
+
     def calculate_data(self):
         """
         Filter and update distance estimates.
@@ -447,14 +480,14 @@ class BermudaAdvert:
             # DEVICE HAS ARRIVED!
             # We have just newly come into range (or we're starting up)
             # accept the new reading as-is.
-            self.rssi_distance = self.rssi_distance_raw
+            self.rssi_distance = self._cycle_reading()
             # And ensure the smoothing history gets a fresh start
 
-            if self.rssi_distance_raw is not None:
+            if self.rssi_distance is not None:
                 # clear tends to be more efficient than re-creating
                 # and might have fewer side-effects.
                 self.hist_distance_by_interval.clear()
-                self.hist_distance_by_interval.append(self.rssi_distance_raw)
+                self.hist_distance_by_interval.append(self.rssi_distance)
 
         elif new_stamp is None and (self.stamp is None or self.stamp < monotonic_time_coarse() - DISTANCE_TIMEOUT):
             # DEVICE IS AWAY!
@@ -465,6 +498,9 @@ class BermudaAdvert:
                 self.hist_distance_by_interval.clear()
 
         else:
+            # The reading this cycle adds to the smoothing history.
+            raw = self._cycle_reading()
+
             # Add the current reading (whether new or old) to
             # a historical log that is evenly spaced by update_interval.
 
@@ -474,27 +510,45 @@ class BermudaAdvert:
                 # How far (away) did it travel in how long?
                 # we check this reading against the recent readings to find
                 # the peak average velocity we are alleged to have reached.
-                velo_newdistance = self.hist_distance[0]
+                # With fast sampling, check the reading that will enter the
+                # smoothing (the cycle's median), not just the latest one.
+                velo_newdistance = raw if self.hist_scale > 1 else self.hist_distance[0]
                 velo_newstamp = self.hist_stamp[0]
                 peak_velocity = 0
                 # walk through the history of distances/stamps, and find
                 # the peak
-                delta_t = velo_newstamp - self.hist_stamp[1]
-                delta_d = velo_newdistance - self.hist_distance[1]
-                if delta_t > 0:
-                    peak_velocity = delta_d / delta_t
+                # The newest earlier reading to compare with: the previous one,
+                # or with fast sampling the newest one at least a cycle older
+                # (0: none is, so no velocity).
+                first = 1
+                if self.velocity_min_dt:
+                    first = next(
+                        (
+                            i
+                            for i in range(1, min(len(self.hist_stamp), len(self.hist_distance)))
+                            if velo_newstamp - self.hist_stamp[i] >= self.velocity_min_dt
+                        ),
+                        0,
+                    )
+                if first:
+                    delta_t = velo_newstamp - self.hist_stamp[first]
+                    delta_d = velo_newdistance - self.hist_distance[first]
+                    if delta_t > 0:
+                        peak_velocity = delta_d / delta_t
                 # if our initial reading is an approach, we are done here
                 if peak_velocity >= 0:
                     # islice avoids copying the (small, HIST_KEEP_COUNT-bounded) lists
                     # that a [2:] slice would allocate on every call.
                     for old_distance, old_stamp in zip(
-                        islice(self.hist_distance, 2, None), islice(self.hist_stamp, 2, None), strict=False
+                        islice(self.hist_distance, first + 1, None),
+                        islice(self.hist_stamp, first + 1, None),
+                        strict=False,
                     ):
                         if old_stamp is None:
                             continue  # Skip this iteration if hist_stamp[i] is None
 
                         delta_t = velo_newstamp - old_stamp
-                        if delta_t <= 0:
+                        if delta_t <= 0 or delta_t < self.velocity_min_dt:
                             # Additionally, skip if delta_t is zero or negative
                             # to avoid division by zero
                             continue
@@ -528,9 +582,9 @@ class BermudaAdvert:
                     self.hist_distance_by_interval.insert(0, self.hist_distance_by_interval[0])
                 else:
                     # If nothing to duplicate, just plug in the raw distance.
-                    self.hist_distance_by_interval.insert(0, self.rssi_distance_raw)
+                    self.hist_distance_by_interval.insert(0, raw)
             else:
-                self.hist_distance_by_interval.insert(0, self.rssi_distance_raw)
+                self.hist_distance_by_interval.insert(0, raw)
 
             # trim the log to length
             if len(self.hist_distance_by_interval) > self.conf_smoothing_samples:
@@ -557,7 +611,7 @@ class BermudaAdvert:
             # at that scale. Revisit if conf_smoothing_samples or the
             # device/scanner count grow much larger than that.
             dist_total: float = 0
-            local_min: float = self.rssi_distance_raw or DISTANCE_INFINITE
+            local_min: float = raw or DISTANCE_INFINITE
             for distance in self.hist_distance_by_interval:
                 if distance is not None and distance <= local_min:
                     local_min = distance
@@ -570,16 +624,20 @@ class BermudaAdvert:
 
             # Finally, set the new, smoothed rssi_distance value.
             # The average is only helpful if it's lower than the actual reading.
-            if self.rssi_distance_raw is None or movavg < self.rssi_distance_raw:
+            if raw is None or movavg < raw:
                 self.rssi_distance = movavg
             else:
-                self.rssi_distance = self.rssi_distance_raw
+                self.rssi_distance = raw
+
+        if self.hist_scale > 1:
+            self.calc_stamp = self.stamp
 
         # Trim our history lists
-        del self.hist_distance[HIST_KEEP_COUNT:]
-        del self.hist_interval[HIST_KEEP_COUNT:]
-        del self.hist_rssi[HIST_RSSI_KEEP_COUNT:]
-        del self.hist_stamp[HIST_RSSI_KEEP_COUNT:]
+        keep, keep_rssi = HIST_KEEP_COUNT * self.hist_scale, HIST_RSSI_KEEP_COUNT * self.hist_scale
+        del self.hist_distance[keep:]
+        del self.hist_interval[keep:]
+        del self.hist_rssi[keep_rssi:]
+        del self.hist_stamp[keep_rssi:]
         del self.hist_velocity[HIST_KEEP_COUNT:]
 
     def to_dict(self):
