@@ -510,7 +510,9 @@ class BermudaAdvert:
                 # How far (away) did it travel in how long?
                 # we check this reading against the recent readings to find
                 # the peak average velocity we are alleged to have reached.
-                velo_newdistance = self.hist_distance[0]
+                # With fast sampling, check the reading that will enter the
+                # smoothing (the cycle's median), not just the latest one.
+                velo_newdistance = raw if self.hist_scale > 1 else self.hist_distance[0]
                 velo_newstamp = self.hist_stamp[0]
                 peak_velocity = 0
                 # walk through the history of distances/stamps, and find

@@ -731,7 +731,7 @@ def async_get_advert_snapshot(
 
     `include_history` adds each advert's recent raw samples as
     ``"history": [[rssi, stamp], ...]`` (newest first, at most HIST_RSSI_KEEP_COUNT entries,
-    four times that with fast_sampling_interval 0.25). Bermuda's own ``distance`` is a running-minimum-biased average
+    six times that with fast_sampling_interval 0.25). Bermuda's own ``distance`` is a running-minimum-biased average
     designed for "which scanner is nearest"; a consumer fitting a position
     from several scanners at once may prefer its own, symmetric estimator over
     the raw samples, and needs the same path-loss parameters Bermuda would

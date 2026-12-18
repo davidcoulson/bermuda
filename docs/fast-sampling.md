@@ -64,14 +64,16 @@ dictionary lookups.
 
 - **Raw history** (`hist_rssi`, `hist_stamp`, what Sextant's snapshot reads):
   every collected reading lands here. The list lengths are multiplied by the
-  sampling factor (`round(1.05 / interval)`, 4 at 0.25 s) so they still cover
-  ~16 s: 64 entries instead of 16.
+  factor `ceil(1.05 / interval) + 1` (6 at 0.25 s: the fast step's readings
+  plus the full cycle's own), so at the most readings a device can give
+  (~5.2 a second) they still cover ~18 s: 96 entries instead of 16.
 - **Smoothing** (`hist_distance_by_interval`): still one entry per full cycle,
   now the **median** of the readings since the last cycle (or the single
   reading, as before). `smoothing_samples` keeps meaning "cycles", so 10 still
   covers ~10.5 s; the gain is a less noisy entry per cycle.
-- **Velocity gate**: compares the newest reading with the newest one at least
-  one cycle (1.05 s) older, instead of the previous reading. With readings
+- **Velocity gate**: checks the cycle's median (the value that enters the
+  smoothing) against the newest reading at least one cycle (1.05 s) older,
+  instead of the latest reading against the previous one. With readings
   0.25 s apart, normal RSSI noise would otherwise look like 4x the speed and
   get readings thrown away. `hist_distance` is scaled like the raw lists, so
   the gate looks back as far as before.
@@ -92,7 +94,7 @@ dictionary lookups.
   per-advert values are class defaults and only appear on adverts when on).
 - On: `dump_devices` adverts gain `hist_scale`, `velocity_min_dt`,
   `calc_stamp`, and their history lists are longer. The snapshot API shape is
-  unchanged; `history` / `hist_rssi` carry up to 64 samples instead of 16, so
+  unchanged; `history` / `hist_rssi` carry up to 96 samples instead of 16, so
   Sextant's 15 s median gets more samples and its snapshot payload grows.
 - Local USB adapters give no stamps and are left to the full cycle.
 - Intervals outside 0.1-0.5 s are refused by the options flow and the API

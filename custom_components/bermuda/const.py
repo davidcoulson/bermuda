@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from datetime import timedelta
 from enum import Enum
 from typing import Final
@@ -334,9 +335,15 @@ def fast_sampling_interval(options) -> float:
 
 
 def fast_sampling_scale(options) -> int:
-    """How many readings per UPDATE_INTERVAL the fast collect step can add (1 when it is off)."""
+    """
+    How much longer the history lists are kept with fast sampling on (1 when off).
+
+    Readings per UPDATE_INTERVAL: the fast step's, plus the full cycle's own
+    collection, which still runs beside it. So the lists cover at least the
+    same time span as with one reading per cycle.
+    """
     interval = fast_sampling_interval(options)
-    return round(UPDATE_INTERVAL / interval) if interval else 1
+    return math.ceil(UPDATE_INTERVAL / interval) + 1 if interval else 1
 
 
 CONF_CREATE_SCANNER_ENTITIES, DEFAULT_CREATE_SCANNER_ENTITIES = "create_scanner_entities", True

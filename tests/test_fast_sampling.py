@@ -107,7 +107,7 @@ def test_fast_readings_fold_into_one_smoothing_entry_per_cycle():
     rig = _Rig(OPTS | {CONF_FAST_SAMPLING_INTERVAL: 0.25})
     rig.hear(-60, 1000.0)
     rig.calc()
-    assert rig.advert.hist_scale == 4
+    assert rig.advert.hist_scale == 6  # ceil(1.05 / 0.25) fast readings + the full cycle's own
 
     rig.now = 1000.0 + UPDATE_INTERVAL
     for k, rssi in enumerate((-61, -62, -60, -63)):
@@ -133,9 +133,12 @@ def test_fast_history_keeps_the_same_time_span():
         if k % 4 == 3:
             rig.calc()
     advert = rig.advert
-    assert len(advert.hist_rssi) == len(advert.hist_stamp) == HIST_RSSI_KEEP_COUNT * 4
+    assert len(advert.hist_rssi) == len(advert.hist_stamp) == HIST_RSSI_KEEP_COUNT * 6
     span = advert.hist_stamp[0] - advert.hist_stamp[-1]
-    assert span == pytest.approx((HIST_RSSI_KEEP_COUNT * 4 - 1) * 0.25)
+    assert span == pytest.approx((HIST_RSSI_KEEP_COUNT * 6 - 1) * 0.25)
+    # Even at ~5.2 readings a second (4.2 from the fast step, 0.95 from the full cycle)
+    # the lists still cover the ~16 s they did at one reading per cycle.
+    assert HIST_RSSI_KEEP_COUNT * 6 / (1 / 0.25 + 1 / UPDATE_INTERVAL) >= HIST_RSSI_KEEP_COUNT * UPDATE_INTERVAL * 0.9
 
 
 def test_fast_velocity_gate_compares_across_a_cycle():
@@ -154,6 +157,22 @@ def test_fast_velocity_gate_compares_across_a_cycle():
     assert rig.advert.hist_velocity[0] == pytest.approx((far - near) / 1.25)
     assert rig.advert.hist_velocity[0] < OPTS[CONF_MAX_VELOCITY]
     assert rig.advert.hist_distance_by_interval[0] != rig.advert.hist_distance_by_interval[1]
+
+
+def test_fast_velocity_gate_checks_the_median():
+    """A run of far readings whose median is an implausible retreat is rejected, even if the latest is near."""
+    rig = _Rig(OPTS | {CONF_FAST_SAMPLING_INTERVAL: 0.25})
+    for k in range(5):
+        rig.now = 1000.0 + k * 0.25
+        rig.hear(-55, rig.now)  # 1 m
+    rig.calc()
+    before = rig.advert.hist_distance_by_interval[0]
+    for rssi in (-78, -78, -78, -55):  # ~6 m, 6, 6, then 1 m, within the next second
+        rig.now += 0.25
+        rig.hear(rssi, rig.now)
+    rig.calc()
+    assert rig.advert.hist_velocity[0] > OPTS[CONF_MAX_VELOCITY]
+    assert rig.advert.hist_distance_by_interval[0] == before  # the cycle's entry repeats the last one
 
 
 TRACKED = "D2:00:00:00:00:01"
@@ -218,5 +237,5 @@ def test_interval_limits(value, ok):
         with pytest.raises(vol.Invalid):
             _MANAGED_OPTION_SCHEMA({CONF_FAST_SAMPLING_INTERVAL: value})
     # A value stored before the limits existed is clamped, never a zero-length timer.
-    assert ba.fast_sampling_scale({CONF_FAST_SAMPLING_INTERVAL: 1e-7}) == round(UPDATE_INTERVAL / 0.1)
-    assert ba.fast_sampling_scale({CONF_FAST_SAMPLING_INTERVAL: 0.9}) == 2
+    assert ba.fast_sampling_scale({CONF_FAST_SAMPLING_INTERVAL: 1e-7}) == 12  # clamped to 0.1 s
+    assert ba.fast_sampling_scale({CONF_FAST_SAMPLING_INTERVAL: 0.9}) == 4  # clamped to 0.5 s
