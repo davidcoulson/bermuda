@@ -362,17 +362,22 @@ async def test_a_handler_that_could_not_be_removed_takes_no_more_packets(hass, s
     connection = StickyConnection()
     coordinator, _scanner, _connection, listener = await _attached(hass, setup_bermuda_entry, connection)
     advert = next(iter(coordinator._get_device(TRACKED).adverts.values()))
+    old = listener._attached["proxy1"][3]
     ESPHOME_ENTRIES[0].state = ConfigEntryState.NOT_LOADED
     listener.refresh()  # detached, but the old handler is still on the connection
     ESPHOME_ENTRIES[0].state = ConfigEntryState.LOADED
     listener.refresh()  # attached again, to the same connection
     assert connection.count() == 2
+    new = listener._attached["proxy1"][3]
+    assert new is not old
+    assert (old.live, new.live) == (False, True)
     n = len(advert.hist_rssi)
     stamp = time.monotonic() + 1
     with patch.object(pl, "monotonic_time_coarse", return_value=stamp):
         connection.deliver(FakeBatch((TRACKED, -66)))
     assert len(advert.hist_rssi) == n + 1  # once, not once per handler
     listener.close()
+    assert not new.live
     with patch.object(pl, "monotonic_time_coarse", return_value=stamp + 1):
         connection.deliver(FakeBatch((TRACKED, -67)))
     assert len(advert.hist_rssi) == n + 1
