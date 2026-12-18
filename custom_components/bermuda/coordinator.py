@@ -867,11 +867,6 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
             if refresh_findmy is not None:
                 refresh_findmy()
 
-            if self.packet_listener is not None:
-                # Before the gather: a proxy's replaced connection gives its pairs back to
-                # the poll now, not after the gather has skipped their new packets.
-                self.packet_listener.refresh()
-
             # The main "get all adverts from the backend" part.
             result_gather_adverts = self._async_gather_advert_data()
 
@@ -967,6 +962,12 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
         # full if something has asked for that since the last cycle.
         self._refresh_scanners()
         self._apply_scanner_radii()
+
+        if self.packet_listener is not None:
+            # Before the adverts are read: a proxy's replaced connection gives its pairs back
+            # to the poll now, not after this gather has skipped their new packets. After the
+            # scanners are refreshed: a proxy Bermuda meets in this cycle is attached in it.
+            self.packet_listener.refresh()
 
         for ha_scanner in self._hascanners:
             # Create / Get the BermudaDevice for this scanner

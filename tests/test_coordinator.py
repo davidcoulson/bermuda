@@ -639,6 +639,7 @@ def test_gather_skips_old_adverts_by_the_scanners_stamps():
         findmy_manager=SimpleNamespace(check_mac=lambda address: None),
         _beacon_seen={},
         _scanner_list=set(),
+        packet_listener=None,
     )
     coordinator._beacon_throttled = lambda *a: BermudaDataUpdateCoordinator._beacon_throttled(coordinator, *a)
     BermudaDataUpdateCoordinator._async_gather_advert_data(coordinator)

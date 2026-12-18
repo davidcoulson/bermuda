@@ -220,9 +220,9 @@ def test_listener_off_leaves_the_advert_as_main():
 # --- the coordinator: attach, take, reconnect, unload, fall back -------------------
 
 
-async def _attached(hass, entry):
+async def _attached(hass, entry, connection=None):
     coordinator, scanner = _coordinator_with_scanner(entry)
-    connection = FakeConnection()
+    connection = connection or FakeConnection()
     _esphome_entry(hass, connection)
     coordinator.packet_listener = listener = PacketListener(coordinator)
     _hear(scanner, TRACKED, -60, time.monotonic())
@@ -295,6 +295,87 @@ def test_a_released_pair_never_counts_a_taken_packet_again():
     assert advert.hist_rssi == [-62, -60]
     rig.hear(-80, 1001.3)  # a newer packet: the poll's
     assert advert.hist_rssi == [-80, -62, -60]
+
+
+def test_a_copy_the_poll_has_read_is_not_counted_again_after_release():
+    rig = _Rig(OPTS | {CONF_FAST_SAMPLING_INTERVAL: 0.25})
+    rig.hear(-60, 1000.0)
+    advert = rig.advert
+    assert advert.add_packet(-62, 1001.0)
+    rig.hear(-62, 1001.1)  # habluetooth's copy, stamped late: the fast step reads its other fields
+    listener = PacketListener(SimpleNamespace(devices={rig.parent.address: rig.parent}))
+    rig.parent.adverts = {(rig.parent.address, rig.scanner.address): advert}
+    listener._targets = {1: rig.parent.address}
+    listener._release()
+    assert advert.packet_until < 1001.1  # outside the released window: only meta_stamp knows it
+    rig.hear(-62, 1001.1)  # the full cycle finds the same copy again
+    assert advert.hist_rssi == [-62, -60]
+
+
+async def test_packets_that_wait_too_long_count_as_skipped(hass, setup_bermuda_entry):
+    coordinator, _scanner, connection, listener = await _attached(hass, setup_bermuda_entry)
+    coordinator._get_device(TRACKED).adverts.clear()
+    skipped = listener.packets_skipped
+    old = time.monotonic() - pl.PENDING_SECS - 1
+    with patch.object(pl, "monotonic_time_coarse", return_value=old):
+        connection.deliver(FakeBatch((TRACKED, -61), (TRACKED, -62)))
+    pair = next(iter(listener._pending))
+    listener.refresh()  # the full cycle drops them
+    assert not listener._pending
+    assert listener.packets_skipped == skipped + 2
+
+    with patch.object(pl, "monotonic_time_coarse", return_value=old):
+        connection.deliver(FakeBatch((TRACKED, -63)))
+    taken = []
+    listener.deliver_pending(  # an advert made first finds them too old
+        SimpleNamespace(device_address=pair[0], scanner_address=pair[1], add_packet=lambda *a: taken.append(a))
+    )
+    assert not taken
+    assert listener.packets_skipped == skipped + 3
+
+
+async def test_a_new_proxy_is_attached_in_the_cycle_that_finds_it(hass, setup_bermuda_entry):
+    coordinator = setup_bermuda_entry.runtime_data.coordinator
+    coordinator._waitingfor_load_manufacturer_ids = False
+    coordinator.options[CONF_FAST_SAMPLING_INTERVAL] = 0.25
+    scanner = FakeScanner(PROXY)
+    coordinator._refresh_scanners = lambda force=False: coordinator._get_or_create_device(
+        scanner.source
+    ).async_as_scanner_init(scanner)
+    coordinator._apply_scanner_radii = lambda: None
+    coordinator._hascanners = [scanner]
+    connection = FakeConnection()
+    _esphome_entry(hass, connection)
+    coordinator.packet_listener = PacketListener(coordinator)
+    coordinator._async_update_data_internal()  # Bermuda meets the proxy in this cycle's gather
+    assert connection.count() == 1
+
+
+class StickyConnection(FakeConnection):
+    """A connection whose remove callable fails and leaves the handler in place."""
+
+    def _remove(self, on_message, msg_types):
+        raise RuntimeError("gone")
+
+
+async def test_a_handler_that_could_not_be_removed_takes_no_more_packets(hass, setup_bermuda_entry):
+    connection = StickyConnection()
+    coordinator, _scanner, _connection, listener = await _attached(hass, setup_bermuda_entry, connection)
+    advert = next(iter(coordinator._get_device(TRACKED).adverts.values()))
+    ESPHOME_ENTRIES[0].state = ConfigEntryState.NOT_LOADED
+    listener.refresh()  # detached, but the old handler is still on the connection
+    ESPHOME_ENTRIES[0].state = ConfigEntryState.LOADED
+    listener.refresh()  # attached again, to the same connection
+    assert connection.count() == 2
+    n = len(advert.hist_rssi)
+    stamp = time.monotonic() + 1
+    with patch.object(pl, "monotonic_time_coarse", return_value=stamp):
+        connection.deliver(FakeBatch((TRACKED, -66)))
+    assert len(advert.hist_rssi) == n + 1  # once, not once per handler
+    listener.close()
+    with patch.object(pl, "monotonic_time_coarse", return_value=stamp + 1):
+        connection.deliver(FakeBatch((TRACKED, -67)))
+    assert len(advert.hist_rssi) == n + 1
 
 
 async def test_a_replaced_connection_is_noticed_before_the_gather(hass, setup_bermuda_entry):
@@ -444,8 +525,9 @@ async def test_listener_is_built_from_options_and_removed_on_unload(hass):
     assert listener is not None
     assert listener.active
     # Pretend a cycle attached it to the proxy.
-    remove = connection.add_message_callback(lambda m: None, (FakeBatch,))
-    listener._attached["proxy1"] = (connection, remove, PROXY.lower())
+    handler = listener._handler_for(PROXY.lower())
+    remove = connection.add_message_callback(handler, (FakeBatch,))
+    listener._attached["proxy1"] = (connection, remove, PROXY.lower(), handler)
     assert connection.count() == 1
 
     assert await hass.config_entries.async_unload(entry.entry_id)
