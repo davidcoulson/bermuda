@@ -346,6 +346,18 @@ def fast_sampling_scale(options) -> int:
     return math.ceil(UPDATE_INTERVAL / interval) + 1 if interval else 1
 
 
+CONF_PACKET_LISTENER, DEFAULT_PACKET_LISTENER = "packet_listener", False
+DOCS[CONF_PACKET_LISTENER] = (
+    "Copy every advert packet ESPHome proxies send for tracked devices into their"
+    " history, instead of only the latest one per poll. Needs fast sampling on;"
+    " off (default) changes nothing. See docs/fast-sampling.md."
+)
+# A poll stamp this close to the listener's newest reading is that same reading: both
+# stamp one batch with the coarse monotonic clock, a call or two apart, so they can sit
+# a clock tick (a few ms) apart. A proxy sends a batch every ~100-200 ms.
+PACKET_STAMP_SLACK = 0.05
+
+
 CONF_CREATE_SCANNER_ENTITIES, DEFAULT_CREATE_SCANNER_ENTITIES = "create_scanner_entities", True
 DOCS[CONF_CREATE_SCANNER_ENTITIES] = (
     "Create a per-scanner distance sensor for every tracked device x scanner pair. "

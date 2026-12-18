@@ -1,0 +1,211 @@
+"""
+Packet listener (CONF_PACKET_LISTENER): a copy of every advert packet ESPHome proxies send.
+
+habluetooth keeps only each proxy's latest advert per device, so the poll (the full
+cycle, and the fast step between cycles) misses every packet that a newer one
+overwrote first, and every packet that shared a batch with a newer one. Its
+per-address advert callback cannot help: it runs after habluetooth's Apple noise
+filter, which drops the Handoff (0x0C) and 0x0B packets most in-use iPhones and
+Watches send.
+
+ESPHome proxies send adverts to Home Assistant in batches
+(BluetoothLERawAdvertisementsResponse) over their API connection, and aioesphomeapi
+calls every handler registered for that message type. This adds one more handler
+per proxy. It sends nothing to the proxy and leaves Home Assistant's own
+subscription and handler alone. Each packet from a tracked address goes into that
+proxy's advert history, stamped like habluetooth stamps it: the batch's arrival on
+the coarse monotonic clock.
+
+shortcut: reads ESPHome's ``entry.runtime_data.client`` and aioesphomeapi's private
+``APIClient._connection``; there is no public per-packet hook. Anything missing or of
+another shape is logged once and that proxy is left to the poll, so a Home
+Assistant update turns the listener off rather than breaking Bermuda. Upgrade to a
+public hook if habluetooth's per-address callback ever runs before the Apple filter.
+"""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
+
+from bluetooth_data_tools import monotonic_time_coarse
+from homeassistant.config_entries import ConfigEntryState
+
+from .const import _LOGGER
+from .util import mac_norm
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from .coordinator import BermudaDataUpdateCoordinator
+
+ESPHOME_DOMAIN = "esphome"
+
+
+def raw_advertisements_type() -> type | None:
+    """The raw advert batch message class of aioesphomeapi, or None when it cannot be imported."""
+    try:
+        from aioesphomeapi import BluetoothLERawAdvertisementsResponse  # noqa: PLC0415
+    except ImportError:
+        return None
+    return BluetoothLERawAdvertisementsResponse
+
+
+def mac_to_int(address: str) -> int | None:
+    """The 48-bit integer ESPHome sends for an address like AA:BB:CC:DD:EE:FF, or None."""
+    digits = address.replace(":", "")
+    if len(digits) != 12:
+        return None
+    try:
+        return int(digits, 16)
+    except ValueError:
+        return None
+
+
+class PacketListener:
+    """One extra raw-advert handler on each ESPHome proxy's API connection."""
+
+    def __init__(self, coordinator: BermudaDataUpdateCoordinator) -> None:
+        self._coordinator = coordinator
+        self._msg_type = raw_advertisements_type()
+        # ESPHome entry_id -> (the connection it is attached to, its remove callable)
+        self._attached: dict[str, tuple[Any, Callable[[], None]]] = {}
+        # Integer address as ESPHome sends it -> Bermuda's device key (lower-case mac).
+        self._targets: dict[int, str] = {}
+        self._targets_from: frozenset[str] | None = None
+        self._warned: set[str] = set()
+        self.failed = False
+        self.closed = False
+        self.packets = 0  # readings taken
+        self.packets_skipped = 0  # tracked packets with no advert yet, or refused by add_packet
+        if self._msg_type is None:
+            self._warn_once("import", "Packet listener is off: aioesphomeapi's raw advert message is not available")
+
+    def _warn_once(self, key: str, msg: str, *args, exc_info: bool = False) -> None:
+        if key not in self._warned:
+            self._warned.add(key)
+            _LOGGER.warning(msg + "; tracked devices keep their polled readings", *args, exc_info=exc_info)
+
+    @property
+    def active(self) -> bool:
+        return self._msg_type is not None and not self.failed and not self.closed
+
+    def set_addresses(self, addresses: frozenset[str]) -> None:
+        """The tracked addresses (upper-case, as the fast step collects them, rotating ones included)."""
+        if addresses is self._targets_from:
+            return
+        targets = {}
+        for address in addresses:
+            if (key := mac_to_int(address)) is not None:
+                targets[key] = mac_norm(address)
+        self._targets, self._targets_from = targets, addresses
+
+    def refresh(self) -> None:
+        """Attach to every loaded ESPHome proxy's current connection; drop handlers on gone ones. Never raises."""
+        if not self.active:
+            if self._attached:
+                self.close()
+            return
+        try:
+            self._refresh()
+        except Exception:  # noqa: BLE001 - the listener must never break the update cycle
+            self._warn_once("refresh", "Packet listener could not attach to the ESPHome proxies", exc_info=True)
+
+    def _esphome_entries(self):
+        return self._coordinator.hass.config_entries.async_entries(ESPHOME_DOMAIN)
+
+    def _refresh(self) -> None:
+        seen = set()
+        for entry in self._esphome_entries():
+            if entry.state is not ConfigEntryState.LOADED:
+                continue
+            data = getattr(entry, "runtime_data", None)
+            client = getattr(data, "client", None)
+            info = getattr(data, "device_info", None)
+            if client is None or info is None:
+                self._warn_once(
+                    "entry", "Packet listener: an ESPHome entry has no client/device_info (%s)", entry.title
+                )
+                continue
+            source = getattr(info, "bluetooth_mac_address", None) or getattr(info, "mac_address", None)
+            scanner = self._coordinator._get_device(source) if source else None  # noqa: SLF001
+            if scanner is None or not scanner.is_remote_scanner:
+                continue  # not a Bluetooth proxy, or not one Bermuda uses yet
+            if not hasattr(client, "_connection"):
+                self._warn_once("connection", "Packet listener: aioesphomeapi's client has no _connection")
+                continue
+            connection = client._connection  # noqa: SLF001
+            if connection is None:
+                continue  # disconnected: the poll carries on, a new connection is picked up next cycle
+            seen.add(entry.entry_id)
+            current = self._attached.get(entry.entry_id)
+            if current is not None and current[0] is connection:
+                continue
+            if current is not None:
+                self._detach(entry.entry_id)
+            add = getattr(connection, "add_message_callback", None)
+            if add is None:
+                self._warn_once("callback", "Packet listener: aioesphomeapi's connection has no add_message_callback")
+                continue
+            try:
+                remove = add(self._handler_for(mac_norm(scanner.address)), (self._msg_type,))
+            except Exception:  # noqa: BLE001 - a changed signature: leave this proxy to the poll
+                self._warn_once("add", "Packet listener could not add its handler", exc_info=True)
+                continue
+            self._attached[entry.entry_id] = (connection, remove)
+        for entry_id in [e for e in self._attached if e not in seen]:
+            self._detach(entry_id)
+
+    def _detach(self, entry_id: str) -> None:
+        _connection, remove = self._attached.pop(entry_id)
+        try:
+            remove()
+        except Exception:  # noqa: BLE001 - the connection may be gone already
+            _LOGGER.debug("Packet listener: removing a handler failed", exc_info=True)
+
+    def close(self) -> None:
+        """Remove every handler (unload, reload, reload_code)."""
+        self.closed = True
+        for entry_id in list(self._attached):
+            self._detach(entry_id)
+
+    def _handler_for(self, scanner_address: str) -> Callable[[Any], None]:
+        devices = self._coordinator.devices
+
+        def on_raw_advertisements(msg) -> None:
+            # Runs inside aioesphomeapi's read path for every batch the proxy sends: nothing may escape.
+            if self.failed or self.closed:
+                return
+            try:
+                now = monotonic_time_coarse()
+                targets = self._targets
+                advertisements = msg.advertisements
+                # Indexed, not iterated: protobuf's repeated-field iterator logs at its end (as in bleak-esphome).
+                for i in range(len(advertisements)):
+                    adv = advertisements[i]
+                    if (key := targets.get(adv.address)) is None:
+                        continue
+                    device = devices.get(key)
+                    advert = device.adverts.get((device.address, scanner_address)) if device is not None else None
+                    # No advert yet: the poll creates it from habluetooth's copy, with the advert's other fields.
+                    if advert is not None and advert.add_packet(adv.rssi, now):
+                        self.packets += 1
+                        device.last_seen = max(device.last_seen, advert.stamp)
+                    else:
+                        self.packets_skipped += 1
+            except Exception:  # noqa: BLE001
+                self.failed = True
+                self._warn_once(
+                    "handler", "Packet listener stopped: an advert batch had an unexpected shape", exc_info=True
+                )
+
+        return on_raw_advertisements
+
+    def diagnostics(self) -> dict[str, Any]:
+        return {
+            "active": self.active,
+            "failed": self.failed,
+            "proxies_attached": len(self._attached),
+            "tracked_addresses": len(self._targets),
+            "packets_taken": self.packets,
+            "packets_skipped": self.packets_skipped,
+        }

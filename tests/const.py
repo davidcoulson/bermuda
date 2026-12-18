@@ -30,6 +30,7 @@ MOCK_OPTIONS_GLOBALS = {
     # Fork addition: the global-options form carries the scanner-entity toggle.
     custom_components.bermuda.const.CONF_CREATE_SCANNER_ENTITIES: True,
     custom_components.bermuda.const.CONF_FAST_SAMPLING_INTERVAL: 0.0,
+    custom_components.bermuda.const.CONF_PACKET_LISTENER: False,
 }
 
 MOCK_OPTIONS_DEVICES = {

@@ -24,6 +24,7 @@ BEACON_HEARD_BY, FRESH = 6, 0.7
 FLEET = bytes.fromhex("0215fde3b1502f6443baaee9867f75ee4a6f0001")
 CYCLES = int(os.environ.get("BENCH_CYCLES", 300))
 FAST = float(os.environ.get("BENCH_FAST", 0))  # fast sampling interval; 0 = off
+PACKETS = int(os.environ.get("BENCH_PACKETS", 0))  # with FAST: time the packet listener's per-packet work
 
 
 class FakeScanner(BaseHaRemoteScanner):
@@ -157,3 +158,42 @@ async def test_bench_cycle(hass, setup_bermuda_entry):
             f" {sum(len(a.hist_rssi) for d in tracked for a in coordinator._get_device(d).adverts.values()) / max(1, sum(len(coordinator._get_device(d).adverts) for d in tracked)):.1f} rssi samples/advert"
         )
     print(f"  devices {len(coordinator.devices)} remembered {sum(len(s.data) for s in scanners)}")
+    if PACKETS and FAST:
+        _bench_packets(coordinator, scanners, tracked, others[N_TRACKED:], rng, heard)
+
+
+def _bench_packets(coordinator, scanners, tracked, untracked, rng, heard):  # noqa: PLR0913
+    """Per-packet cost of the listener's handler: batches of 1-16 packets, tracked and not, on every proxy."""
+    from unittest.mock import patch  # noqa: PLC0415
+
+    import custom_components.bermuda.packet_listener as pl  # noqa: PLC0415
+
+    class Batch:
+        def __init__(self, packets):
+            self.advertisements = [SimpleNamespace(address=a, rssi=r) for a, r in packets]
+
+    with patch.object(pl, "raw_advertisements_type", return_value=Batch):
+        listener = pl.PacketListener(coordinator)
+    listener.set_addresses(coordinator._fast_addresses)
+    handlers = {s.source: listener._handler_for(s.source.lower()) for s in scanners}
+    as_int = {d: pl.mac_to_int(d.upper()) for d in tracked + untracked}
+
+    def make_batch(pool, size):
+        # One proxy's batch: devices that proxy hears, as on the house.
+        scanner = rng.choice(heard[rng.choice(pool)])
+        near = [d for d in pool if scanner in heard[d]]
+        packets = [(as_int[rng.choice(near)], rng.randint(-95, -50)) for _ in range(size)]
+        return handlers[scanner.source], Batch(packets)
+
+    for label, pool, size in (("tracked", tracked, 2), ("untracked", untracked, 2), ("tracked", tracked, 16)):
+        batches = [make_batch(pool, size) for _ in range(20000 // size)]
+        stamp = time.monotonic()
+        with patch.object(pl, "monotonic_time_coarse", lambda: stamp):
+            t = time.perf_counter()
+            for handler, batch in batches:
+                handler(batch)
+            dt = time.perf_counter() - t
+        print(f"  packet listener, {label}, {size}/batch: {dt / (len(batches) * size) * 1e6:.2f} us/packet")
+    print(
+        f"  packet listener took {listener.packets}, skipped {listener.packets_skipped} (no advert on that proxy yet)"
+    )

@@ -38,6 +38,7 @@ async def async_get_config_entry_diagnostics(hass: HomeAssistant, entry: Bermuda
         "tiles": coordinator.redact_data(
             {"manager": coordinator.tile_manager.diagnostics(), "capture": tile_capture(coordinator)}
         ),
+        "packet_listener": coordinator.packet_listener.diagnostics() if coordinator.packet_listener else None,
         "bt_manager": coordinator.redact_data(bt_diags),
     }
     return data

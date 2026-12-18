@@ -103,6 +103,69 @@ dictionary lookups.
 - An exception inside the fast step is logged (rate-limited) and the step
   skipped; the full cycle is unaffected.
 
+## Packet listener (`packet_listener`, off by default)
+
+Fast sampling still reads habluetooth's latest advert per device and proxy, so it
+misses packets that a newer one replaced within 250 ms, and every packet that shared
+an ESPHome batch with a newer one. habluetooth's per-address advert callback cannot
+fill the gap: it runs after the Apple noise pre-filter, which drops the Handoff (0x0C)
+and 0x0B packets most in-use iPhones and Watches send.
+
+With `packet_listener` on (it needs `fast_sampling_interval` set; on its own it logs a
+warning and stays off), Bermuda adds one more handler for
+`BluetoothLERawAdvertisementsResponse` to each ESPHome proxy's aioesphomeapi
+connection (`packet_listener.py`). It sends nothing to the proxy and does not touch
+Home Assistant's own subscription or handler.
+
+- **What it takes.** Every packet from a tracked address (the fast step's set:
+  tracked devices and the current source addresses of tracked iBeacon, Private BLE,
+  FindMy and Tile metadevices, refreshed each cycle) goes into that proxy's
+  `hist_rssi` / `hist_stamp`. Each packet is its own reading, stamped with its batch's
+  arrival on the coarse monotonic clock, as habluetooth stamps it. A packet for an
+  advert the poll has not created yet waits for the poll.
+- **No double counting.** The advert remembers the newest stamp the listener took
+  (`packet_stamp`). When the poll later finds that packet in habluetooth's store
+  (its stamp within `PACKET_STAMP_SLACK`, 50 ms, of the listener's: the two clocks are
+  read a call apart), it adds no reading but still reads the advert's other fields
+  (names, manufacturer data) once (`meta_stamp`). A newer stamp the listener never saw
+  (a proxy it is not attached to) is the poll's to take, as before.
+- **Reconnects and reloads.** Each full cycle it checks every loaded ESPHome entry's
+  current connection, attaches to new ones and removes its handler from replaced ones.
+  Disconnected or unloaded proxies are left to the poll. Every handler is removed on
+  unload, on an options reload and on `reload_code`.
+- **Failure modes.** It reads ESPHome's `entry.runtime_data.client` and aioesphomeapi's
+  private `APIClient._connection`. If either is missing, or the message class cannot
+  be imported, it logs one warning and that proxy (or all of them) stays on the poll.
+  Nothing in the handler can raise into aioesphomeapi's read path: the first error
+  logs one warning, stops the listener, and the next cycle removes its handlers.
+- **Cost** (`BENCH_PACKETS=1` with the fast-sampling bench command above, dev
+  container): 2.4-2.9 µs per tracked packet (mostly the reading itself: the distance
+  and the list inserts), 0.2 µs per untracked packet (one dict lookup). At the house's
+  estimated 500-1,000 tracked packets a second, that is ~1.5-3 ms of main-loop time a
+  second. The fast step keeps running beside it as the fallback.
+- **Expected gain** (from the 2026-12-18 supply study, floors): all tracked pairs
+  388 → at least 446 readings a second; phones on wired / dual-radio proxies
+  2.1 → at least 3.1 a second; phones on single-radio proxies 0.62 → at least 0.70;
+  collars roughly unchanged. Single-radio proxies still hear only ~12-14 % of packets.
+
+### Checking it on the box (read-only, after install and switch-on)
+
+1. **Diagnostics** (Bermuda's config entry, Download diagnostics): `packet_listener`
+   shows `active: true`, `failed: false`, `proxies_attached` close to the number of
+   ESPHome Bluetooth proxies (~148), and `packets_taken` rising between two downloads a
+   minute apart. A large `packets_skipped` share only means adverts not yet created.
+2. **Log**: no `Packet listener` warnings after the reload.
+3. **Readings per pair**: a `bermuda.dump_devices` with `configured_devices: true`,
+   counted with the supply study's `rates.py` / `totals.py`, against `supply.md`'s
+   table. Wired phone pairs should rise from ~2.1 to 3 or more readings a second.
+4. **Double-count check**: collars on single-radio proxies lose nothing to the poll
+   today (0.13 readings a second per pair). They must stay near 0.13; about 0.26 would
+   mean the poll is counting the listener's readings again. In the same dump, tracked
+   adverts on ESPHome proxies have `packet_stamp` within 50 ms of `stamp` or behind it.
+5. **Cost**: `sensor.home_assistant_core_cpu_percent`, an hour before against an hour
+   after; expect under ~1 point more.
+6. **Undo**: `bermuda.set_options` with `packet_listener: false` (Bermuda reloads).
+
 ## Not verified
 
 - Not run on the house (Home Assistant 10.2.3.6), nor on habluetooth 7.2.1.
@@ -111,3 +174,5 @@ dictionary lookups.
   habluetooth change would quietly turn fast sampling off rather than break.
 - Real main-loop cost on the HA box, and how many devices the house tracks.
 - Whether the per-cycle median improves Sextant's positions in practice.
+- The packet listener: not run against a real ESPHome connection (tests use a fake one),
+  not on the house, and not with the box's aioesphomeapi 46.30.0 beyond reading its code.

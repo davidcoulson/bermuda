@@ -365,6 +365,7 @@ MANAGED_OPTIONS = frozenset(
         "update_interval",
         "smoothing_samples",
         "fast_sampling_interval",
+        "packet_listener",
         "create_scanner_entities",
         "track_categories",
         "exclude_devices",
@@ -620,6 +621,7 @@ _MANAGED_OPTION_SCHEMA = vol.Schema(
         vol.Optional("fast_sampling_interval"): vol.All(
             vol.Coerce(float), vol.Any(vol.In([0.0]), vol.Range(min=FAST_SAMPLING_MIN, max=FAST_SAMPLING_MAX))
         ),
+        vol.Optional("packet_listener"): vol.Coerce(bool),
         vol.Optional("create_scanner_entities"): vol.Coerce(bool),
         vol.Optional("tile_identity_probes"): vol.Coerce(bool),
         vol.Optional("track_categories"): [str],

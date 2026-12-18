@@ -37,6 +37,7 @@ from .const import (
     CONF_FAST_SAMPLING_INTERVAL,
     CONF_MAX_RADIUS,
     CONF_MAX_VELOCITY,
+    CONF_PACKET_LISTENER,
     CONF_REF_POWER,
     CONF_RSSI_OFFSETS,
     CONF_SAVE_AND_CLOSE,
@@ -52,6 +53,7 @@ from .const import (
     DEFAULT_FAST_SAMPLING_INTERVAL,
     DEFAULT_MAX_RADIUS,
     DEFAULT_MAX_VELOCITY,
+    DEFAULT_PACKET_LISTENER,
     DEFAULT_REF_POWER,
     DEFAULT_SMOOTHING_SAMPLES,
     DEFAULT_UPDATE_INTERVAL,
@@ -339,6 +341,10 @@ class BermudaOptionsFlowHandler(OptionsFlowWithConfigEntry):
             ): vol.All(
                 vol.Coerce(float), vol.Any(vol.In([0.0]), vol.Range(min=FAST_SAMPLING_MIN, max=FAST_SAMPLING_MAX))
             ),
+            vol.Required(
+                CONF_PACKET_LISTENER,
+                default=self.options.get(CONF_PACKET_LISTENER, DEFAULT_PACKET_LISTENER),
+            ): bool,
             vol.Required(
                 CONF_ATTENUATION,
                 default=_attenuation_default(self.options),

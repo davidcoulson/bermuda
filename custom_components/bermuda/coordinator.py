@@ -78,6 +78,7 @@ from .const import (
     CONF_FAST_SAMPLING_INTERVAL,
     CONF_MAX_RADIUS,
     CONF_MAX_VELOCITY,
+    CONF_PACKET_LISTENER,
     CONF_REF_POWER,
     CONF_RSSI_OFFSETS,
     CONF_SCANNER_RADII,
@@ -116,6 +117,7 @@ from .const import (
     UPDATE_INTERVAL,
     fast_sampling_interval,
 )
+from .packet_listener import PacketListener
 from .util import mac_explode_formats, mac_norm, scanner_radius_key
 
 if TYPE_CHECKING:
@@ -370,6 +372,7 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
                     CONF_REF_POWER,
                     CONF_SMOOTHING_SAMPLES,
                     CONF_FAST_SAMPLING_INTERVAL,
+                    CONF_PACKET_LISTENER,
                     CONF_RSSI_OFFSETS,
                     CONF_TILE_PROBES,
                 ):
@@ -403,6 +406,17 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
                     hass, self._async_fast_collect, timedelta(seconds=fast_interval), name="Bermuda fast sampling"
                 )
             )
+
+        # Packet listener: a copy of every advert batch from each ESPHome proxy, so the
+        # packets the poll would miss still reach tracked devices' history (packet_listener.py).
+        # Off by default; it rides on fast sampling's tracked-address set and history lengths.
+        self.packet_listener: PacketListener | None = None
+        if self.options.get(CONF_PACKET_LISTENER) and self.config_entry is not None:
+            if fast_interval:
+                self.packet_listener = PacketListener(self)
+                self.config_entry.async_on_unload(self.packet_listener.close)
+            else:
+                _LOGGER.warning("Packet listener is off: it needs fast_sampling_interval set (0.1-0.5 s)")
 
     @callback
     def _cancel_advert_callback(self) -> None:
@@ -908,6 +922,9 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
 
             if self.options.get(CONF_FAST_SAMPLING_INTERVAL):
                 self._fast_addresses = self._fast_sample_addresses()
+                if self.packet_listener is not None:
+                    self.packet_listener.set_addresses(self._fast_addresses)
+                    self.packet_listener.refresh()
 
         finally:
             # end of async update
