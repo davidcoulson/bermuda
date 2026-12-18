@@ -177,8 +177,10 @@ Home Assistant's own subscription or handler.
 1. **Diagnostics** (Bermuda's config entry, Download diagnostics): `packet_listener`
    shows `active: true`, `failed: false`, `proxies_attached` close to the number of
    ESPHome Bluetooth proxies (~148), and `packets_taken` rising between two downloads a
-   minute apart. `packets_skipped` counts burst packets past the cap; a large share
-   means a device sending faster than the cap allows.
+   minute apart. `packets_skipped` counts tracked packets not taken: burst packets
+   past the cap, packets that waited over 5 s for an advert, and packets dropped when a
+   pair went back to the poll. A large share means a device sending faster than the cap
+   allows, adverts made late, or proxies that reconnect often.
 2. **Log**: no `Packet listener` warnings after the reload.
 3. **Readings per pair**: a `bermuda.dump_devices` with `configured_devices: true`,
    counted with the supply study's `rates.py` / `totals.py`, against `supply.md`'s

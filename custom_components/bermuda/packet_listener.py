@@ -78,8 +78,8 @@ class PacketListener:
     def __init__(self, coordinator: BermudaDataUpdateCoordinator) -> None:
         self._coordinator = coordinator
         self._msg_type: type | None = None  # resolved at the first loaded ESPHome entry
-        # ESPHome entry_id -> (the connection it is attached to, its remove callable, proxy address)
-        self._attached: dict[str, tuple[Any, Callable[[], None], str]] = {}
+        # ESPHome entry_id -> (the connection it is attached to, its remove callable, proxy address, its handler)
+        self._attached: dict[str, tuple[Any, Callable[[], None], str, Any]] = {}
         # Integer address as ESPHome sends it -> Bermuda's device key (lower-case mac).
         self._targets: dict[int, str] = {}
         self._targets_from: frozenset[str] | None = None
@@ -89,7 +89,9 @@ class PacketListener:
         self.failed = False
         self.closed = False
         self.packets = 0  # readings taken
-        self.packets_skipped = 0  # tracked packets refused by add_packet, or pushed out of a full wait list
+        # Tracked packets not taken: refused by add_packet, pushed out of a full wait list,
+        # waited too long for an advert, or dropped when their pair went back to the poll.
+        self.packets_skipped = 0
 
     def _warn_once(self, key: str, msg: str, *args, exc_info: bool = False) -> None:
         if key not in self._warned:
@@ -154,7 +156,7 @@ class PacketListener:
         if self._pending:
             cutoff = monotonic_time_coarse() - PENDING_SECS
             for key in [k for k, v in self._pending.items() if v[-1][1] < cutoff]:
-                del self._pending[key]  # in place: the handlers hold this dict
+                self.packets_skipped += len(self._pending.pop(key))  # in place: the handlers hold this dict
 
     def deliver_pending(self, advert) -> None:
         """Give a new advert the packets heard for its pair before it existed, oldest first."""
@@ -163,12 +165,10 @@ class PacketListener:
             return
         cutoff = monotonic_time_coarse() - PENDING_SECS
         for rssi, stamp in waiting:
-            if stamp < cutoff:
-                continue
-            if advert.add_packet(rssi, stamp):
-                self.packets += 1
-            else:
+            if stamp < cutoff or not advert.add_packet(rssi, stamp):
                 self.packets_skipped += 1
+            else:
+                self.packets += 1
 
     def _esphome_entries(self):
         return self._coordinator.hass.config_entries.async_entries(ESPHOME_DOMAIN)
@@ -227,15 +227,17 @@ class PacketListener:
             self._warn_once("callback", "Packet listener: aioesphomeapi's connection has no add_message_callback")
             return False
         try:
-            remove = add(self._handler_for(mac_norm(scanner.address)), (self._msg_type,))
+            handler = self._handler_for(mac_norm(scanner.address))
+            remove = add(handler, (self._msg_type,))
         except Exception:  # noqa: BLE001 - a changed signature: leave this proxy to the poll
             self._warn_once("add", "Packet listener could not add its handler", exc_info=True)
             return False
-        self._attached[entry.entry_id] = (connection, remove, mac_norm(scanner.address))
+        self._attached[entry.entry_id] = (connection, remove, mac_norm(scanner.address), handler)
         return True
 
     def _detach(self, entry_id: str, *, release: bool = True) -> None:
-        _connection, remove, scanner_address = self._attached.pop(entry_id)
+        _connection, remove, scanner_address, handler = self._attached.pop(entry_id)
+        handler.live = False  # if remove() fails below, a handler left on the connection takes nothing more
         if release:
             self._release(scanner_address)
         try:
@@ -256,7 +258,7 @@ class PacketListener:
 
         def on_raw_advertisements(msg) -> None:
             # Runs inside aioesphomeapi's read path for every batch the proxy sends: nothing may escape.
-            if self.failed or self.closed:
+            if self.failed or self.closed or not on_raw_advertisements.live:
                 return
             try:
                 now = monotonic_time_coarse()
@@ -292,6 +294,7 @@ class PacketListener:
                 except Exception:  # noqa: BLE001
                     _LOGGER.debug("Packet listener: releasing adverts failed", exc_info=True)
 
+        on_raw_advertisements.live = True  # until _detach
         return on_raw_advertisements
 
     def diagnostics(self) -> dict[str, Any]:
