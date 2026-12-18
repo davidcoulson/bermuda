@@ -93,7 +93,7 @@ dictionary lookups.
 - Off: identical distances and identical `dump_devices` fields (the new
   per-advert values are class defaults and only appear on adverts when on).
 - On: `dump_devices` adverts gain `hist_scale`, `velocity_min_dt`,
-  `fresh_readings`, and their history lists are longer. The snapshot API shape is
+  `calc_stamp`, and their history lists are longer. The snapshot API shape is
   unchanged; `history` / `hist_rssi` carry up to 96 samples instead of 16, so
   Sextant's 15 s median gets more samples and its snapshot payload grows.
 - Local USB adapters give no stamps and are left to the full cycle.
@@ -122,12 +122,13 @@ Home Assistant's own subscription or handler.
   FindMy and Tile metadevices, refreshed each cycle) goes into that proxy's
   `hist_rssi` / `hist_stamp`. Each packet is its own reading, stamped with its batch's
   arrival on the coarse monotonic clock, as habluetooth stamps it. Packets for a
-  pair whose advert the poll has not created yet wait (up to 16, for 5 s); the new
-  advert takes them before the poll's copy, which then only gives the other fields.
-  In a burst, a pair takes at most half its history's length between two full
-  cycles (20 readings at 0.25 s), so the velocity gate keeps a reference from before
-  the last cycle and the cycle's median sees every reading it folds; the rest of the
-  burst is counted in `packets_skipped`.
+  pair whose device or advert the poll has not created yet wait (the newest 16, for
+  5 s); the new advert takes them before the poll's copy, which then only gives the
+  other fields. In a burst, a pair takes at most half its history's length between
+  two full cycles, so the cycle's median sees every reading it folds, and never a
+  reading that would push out the last one old enough (`velocity_min_dt`) for the
+  velocity gate to compare with; the rest of the burst is counted in
+  `packets_skipped`.
 - **No double counting.** The advert remembers the newest stamp the listener took
   (`packet_stamp`). When the poll later finds that packet in habluetooth's store
   (its stamp no more than `PACKET_STAMP_SLACK`, 1 s, after the listener's: the two
@@ -137,7 +138,14 @@ Home Assistant's own subscription or handler.
   (a proxy it is not attached to, or one reconnected since the last cycle) is the
   poll's to take, as before. Bermuda's start-up advert callback, which can run a full
   cycle from inside a proxy's batch, waits until the batch is handled when the
-  listener is on, so the poll never takes a packet before the listener does.
+  listener is on, so the poll never takes a packet before the listener does. When
+  the listener stops hearing a pair (its proxy detached or reloaded, the listener
+  stopped after an error, the address no longer tracked) the pair goes back to the
+  poll at once. Known limits: a proxy that reconnects and sends packets before the
+  next full cycle re-attaches has its packets in that gap within 1 s of the
+  listener's last one left untaken (a reconnect normally takes longer than 1 s), and
+  a stall over 1 s between the two handlers of one batch would count one packet
+  twice.
 - **Reconnects and reloads.** Each full cycle it checks every loaded ESPHome entry's
   current connection, attaches to new ones and removes its handler from replaced ones.
   Disconnected or unloaded proxies are left to the poll. Every handler is removed on

@@ -180,6 +180,31 @@ def test_a_burst_keeps_half_the_history_from_before_the_cycle():
     assert advert.add_packet(-61, 1001.0)  # a new cycle: taking again
 
 
+def test_a_burst_never_pushes_out_the_velocity_reference():
+    rig = _Rig(OPTS | {CONF_FAST_SAMPLING_INTERVAL: 0.5})
+    rig.hear(-60, 1000.0)
+    rig.calc()
+    advert = rig.advert
+    keep = ba.HIST_KEEP_COUNT * advert.hist_scale
+    for _ in range(keep // 2):
+        advert.add_packet(-60, 1001.9)
+    rig.calc()
+    for _ in range(keep // 2):
+        advert.add_packet(-90, 1002.4)
+    newest = advert.hist_stamp[0]
+    kept = advert.hist_stamp[: len(advert.hist_distance)]
+    assert any(newest - st >= advert.velocity_min_dt for st in kept[1:])
+
+
+def test_dumps_keep_mains_fields_with_fast_sampling_and_the_listener_off():
+    rig = _Rig(OPTS | {CONF_FAST_SAMPLING_INTERVAL: 0.25})
+    rig.hear(-60, 1000.0)
+    rig.calc()
+    dump = rig.advert.to_dict()
+    assert "calc_stamp" in dump
+    assert "fresh_readings" not in dump
+
+
 def test_listener_off_leaves_the_advert_as_main():
     """No packet ever taken: no new attributes, same readings (test_fast_sampling's golden test covers the values)."""
     rig = _Rig(OPTS | {CONF_FAST_SAMPLING_INTERVAL: 0.25})
@@ -223,6 +248,70 @@ async def test_packets_before_the_advert_exists_wait_for_it(hass, setup_bermuda_
     advert = next(iter(device.adverts.values()))
     assert advert.hist_rssi == [-62, -61]
     assert listener.diagnostics()["pairs_waiting_for_advert"] == 0
+
+
+async def test_pairs_the_listener_stops_hearing_go_back_to_the_poll(hass, setup_bermuda_entry):
+    coordinator, scanner, connection, listener = await _attached(hass, setup_bermuda_entry)
+    advert = next(iter(coordinator._get_device(TRACKED).adverts.values()))
+    stamp = time.monotonic() + 1
+
+    def listener_takes_one():
+        with patch.object(pl, "monotonic_time_coarse", return_value=stamp):
+            connection.deliver(FakeBatch((TRACKED, -61)))
+        assert advert.packet_stamp == stamp
+
+    # The proxy's entry unloads: its pairs are the poll's again at once.
+    listener_takes_one()
+    ESPHOME_ENTRIES[0].state = ConfigEntryState.NOT_LOADED
+    listener.refresh()
+    assert advert.packet_stamp == 0
+    _hear(scanner, TRACKED, -78, stamp + 0.4)
+    coordinator._async_fast_collect()
+    assert advert.hist_rssi[0] == -78
+
+    # The address leaves the tracked set.
+    ESPHOME_ENTRIES[0].state = ConfigEntryState.LOADED
+    listener.refresh()
+    stamp += 2
+    listener_takes_one()
+    listener.set_addresses(frozenset())
+    assert advert.packet_stamp == 0
+
+
+async def test_handler_failure_gives_pairs_back_to_the_poll(hass, setup_bermuda_entry):
+    coordinator, _scanner, connection, listener = await _attached(hass, setup_bermuda_entry)
+    advert = next(iter(coordinator._get_device(TRACKED).adverts.values()))
+    connection.deliver(FakeBatch((TRACKED, -61)))
+    assert advert.packet_stamp
+    broken = FakeBatch()
+    broken.advertisements = None
+    connection.deliver(broken)
+    assert listener.failed
+    assert advert.packet_stamp == 0
+
+
+async def test_packets_for_a_tracked_address_with_no_device_wait_too(hass, setup_bermuda_entry):
+    _coordinator, _scanner, connection, listener = await _attached(hass, setup_bermuda_entry)
+    listener.set_addresses(frozenset({TRACKED, "4A:00:00:00:00:09"}))  # a restored Tile source, not heard yet
+    connection.deliver(FakeBatch(*[("4A:00:00:00:00:09", -60 - i) for i in range(pl.PENDING_MAX + 2)]))
+    waiting = listener._pending[("4a:00:00:00:00:09", PROXY.lower())]
+    assert len(waiting) == pl.PENDING_MAX
+    assert waiting[-1][0] == -60 - (pl.PENDING_MAX + 1)  # the newest kept
+    assert listener.packets_skipped == 2
+
+
+def test_the_advert_callback_works_before_init_sets_the_listener():
+    """HA replays cached adverts into the callback while __init__ registers it."""
+    from unittest.mock import MagicMock  # noqa: PLC0415
+
+    from custom_components.bermuda.coordinator import BermudaDataUpdateCoordinator  # noqa: PLC0415
+
+    coordinator = object.__new__(BermudaDataUpdateCoordinator)
+    coordinator._listeners = {}
+    coordinator.stamp_last_update = 0
+    coordinator._async_update_data_internal = MagicMock()
+    BermudaDataUpdateCoordinator.async_handle_advert(coordinator, MagicMock(), MagicMock())
+    coordinator._async_update_data_internal.assert_called_once()
 
 
 async def test_the_start_up_poll_waits_for_the_batch_dispatch(hass, setup_bermuda_entry):
@@ -321,7 +410,8 @@ async def test_listener_is_built_from_options_and_removed_on_unload(hass):
     assert listener is not None
     assert listener.active
     # Pretend a cycle attached it to the proxy.
-    listener._attached["proxy1"] = (connection, connection.add_message_callback(lambda m: None, (FakeBatch,)))
+    remove = connection.add_message_callback(lambda m: None, (FakeBatch,))
+    listener._attached["proxy1"] = (connection, remove, PROXY.lower())
     assert connection.count() == 1
 
     assert await hass.config_entries.async_unload(entry.entry_id)

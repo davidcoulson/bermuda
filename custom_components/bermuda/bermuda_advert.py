@@ -100,9 +100,11 @@ class BermudaAdvert:
     # they cover the same time span; velocity_min_dt stops the velocity gate
     # comparing readings a fraction of a second apart, where RSSI noise alone
     # looks like a sprint; fresh_readings counts the readings since the last
-    # calculate_data (a count, not a stamp: listener packets can share one).
+    # calculate_data (a count, not a stamp: listener packets can share one), and
+    # stays out of dump_devices, which still shows calc_stamp.
     hist_scale: int = 1
     velocity_min_dt: float = 0
+    calc_stamp: float = 0
     fresh_readings: int = 0
 
     # Packet listener (CONF_PACKET_LISTENER). packet_stamp is the batch time of the
@@ -161,8 +163,7 @@ class BermudaAdvert:
         # the poll's copy of the latest of them then only gives the advert's other fields.
         listener = getattr(getattr(parent_device, "_coordinator", None), "packet_listener", None)
         if isinstance(listener, PacketListener):
-            for rssi, stamp in listener.pop_pending(self.device_address, self.scanner_address):
-                self.add_packet(rssi, stamp)
+            listener.deliver_pending(self)
 
         # Just pass the rest on to update...
         self.update_advertisement(advertisementdata, self.scanner_device)
@@ -388,9 +389,12 @@ class BermudaAdvert:
         # Same limits as update_advertisement, and -127 as the coordinator drops it (BlueZ's absent device).
         if not (isinstance(rssi, int) and -127 < rssi <= 20) or stamp < self.stamp:
             return False
-        if self.fresh_readings >= HIST_KEEP_COUNT * self.hist_scale // 2:
-            # A burst: keep half the history from before the last cycle, so the velocity gate
-            # still has a reference that old and the cycle's median sees every reading it folds.
+        keep = HIST_KEEP_COUNT * self.hist_scale
+        if self.fresh_readings >= keep // 2:
+            # A burst: the cycle's median folds at most half the history, all of it still there.
+            return False
+        if len(self.hist_distance) >= keep and self.hist_stamp[keep - 2] > stamp - self.velocity_min_dt:
+            # This reading would push out the last one old enough for the velocity gate to compare with.
             return False
         self.packet_stamp = stamp
         if stamp > self.scanner_device.last_seen:
@@ -687,6 +691,7 @@ class BermudaAdvert:
                 self.rssi_distance = raw
 
         if self.hist_scale > 1:
+            self.calc_stamp = self.stamp  # not used any more; kept so dump_devices keeps its fields
             self.fresh_readings = 0
 
         # Trim our history lists
@@ -703,6 +708,8 @@ class BermudaAdvert:
         # linting and typing can catch errors.
         out = {}
         for var, val in vars(self).items():
+            if var == "fresh_readings":
+                continue
             if val == self.options:
                 # skip certain vars that we don't want in the dump output.
                 continue

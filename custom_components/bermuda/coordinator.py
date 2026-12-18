@@ -211,6 +211,10 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
 
     """
 
+    # Read by async_handle_advert, which HA can call while __init__ registers it
+    # (it replays cached adverts), before __init__ sets the real value.
+    packet_listener: PacketListener | None = None
+
     def __init__(
         self,
         hass: HomeAssistant,

@@ -185,19 +185,21 @@ def _bench_packets(coordinator, scanners, tracked, untracked, rng, heard):  # no
         packets = [(as_int[rng.choice(near)], rng.randint(-95, -50)) for _ in range(size)]
         return handlers[scanner.source], Batch(packets)
 
+    adverts = [a for d in tracked if (dev := coordinator._get_device(d)) for a in dev.adverts.values()]
+    clock = [max([time.monotonic()] + [a.stamp for a in adverts])]  # after the cycles' simulated stamps
     for label, pool, size in (("tracked", tracked, 2), ("untracked", untracked, 2), ("tracked", tracked, 16)):
         batches = [make_batch(pool, size) for _ in range(20000 // size)]
-        stamp = time.monotonic()
         dt = 0.0
-        with patch.object(pl, "monotonic_time_coarse", lambda: stamp):
-            # ~200 packets between cycles (the house's rate), so the per-cycle burst cap
-            # (BermudaAdvert.add_packet) does not turn the timed work into refusals.
-            for start in range(0, len(batches), 200 // size):
-                for device in coordinator.devices.values():
-                    for advert in device.adverts.values():
-                        advert.fresh_readings = 0
+        chunk = max(1, 20 // size)
+        with patch.object(pl, "monotonic_time_coarse", lambda: clock[0]):
+            # ~20 packets per 2 s step, each step a new cycle, so add_packet's per-cycle burst
+            # and velocity-reference limits do not turn the timed work into refusals.
+            for start in range(0, len(batches), chunk):
+                clock[0] += 2.0
+                for advert in adverts:
+                    advert.fresh_readings = 0
                 t = time.perf_counter()
-                for handler, batch in batches[start : start + 200 // size]:
+                for handler, batch in batches[start : start + chunk]:
                     handler(batch)
                 dt += time.perf_counter() - t
         print(f"  packet listener, {label}, {size}/batch: {dt / (len(batches) * size) * 1e6:.2f} us/packet")

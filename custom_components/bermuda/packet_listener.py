@@ -78,8 +78,8 @@ class PacketListener:
     def __init__(self, coordinator: BermudaDataUpdateCoordinator) -> None:
         self._coordinator = coordinator
         self._msg_type: type | None = None  # resolved at the first loaded ESPHome entry
-        # ESPHome entry_id -> (the connection it is attached to, its remove callable)
-        self._attached: dict[str, tuple[Any, Callable[[], None]]] = {}
+        # ESPHome entry_id -> (the connection it is attached to, its remove callable, proxy address)
+        self._attached: dict[str, tuple[Any, Callable[[], None], str]] = {}
         # Integer address as ESPHome sends it -> Bermuda's device key (lower-case mac).
         self._targets: dict[int, str] = {}
         self._targets_from: frozenset[str] | None = None
@@ -89,7 +89,7 @@ class PacketListener:
         self.failed = False
         self.closed = False
         self.packets = 0  # readings taken
-        self.packets_skipped = 0  # tracked packets refused by add_packet, or no advert came for them
+        self.packets_skipped = 0  # tracked packets refused by add_packet, or pushed out of a full wait list
 
     def _warn_once(self, key: str, msg: str, *args, exc_info: bool = False) -> None:
         if key not in self._warned:
@@ -108,7 +108,26 @@ class PacketListener:
         for address in addresses:
             if (key := mac_to_int(address)) is not None:
                 targets[key] = mac_norm(address)
+        gone = set(self._targets.values()) - set(targets.values())
         self._targets, self._targets_from = targets, addresses
+        if gone:
+            self._release(keys=gone)
+
+    def _release(self, scanner_address: str | None = None, keys=None) -> None:
+        """
+        Give pairs the listener no longer follows back to the poll.
+
+        update_advertisement skips a poll reading within PACKET_STAMP_SLACK of the
+        listener's newest; once the listener stops hearing a pair (detached, failed,
+        address no longer tracked) that would hide the poll's next readings.
+        """
+        devices = self._coordinator.devices
+        for key in list(self._targets.values()) if keys is None else keys:
+            if (device := devices.get(key)) is None:
+                continue
+            for (_address, scanner), advert in device.adverts.items():
+                if scanner_address is None or scanner == scanner_address:
+                    advert.packet_stamp = 0
 
     def refresh(self) -> None:
         """Attach to every loaded ESPHome proxy's current connection; drop handlers on gone ones. Never raises."""
@@ -125,9 +144,19 @@ class PacketListener:
             for key in [k for k, v in self._pending.items() if v[-1][1] < cutoff]:
                 del self._pending[key]  # in place: the handlers hold this dict
 
-    def pop_pending(self, device_address: str, scanner_address: str) -> list[tuple[int, float]]:
-        """The packets heard for this pair before its advert existed, oldest first (BermudaAdvert takes them)."""
-        return self._pending.pop((device_address, scanner_address), [])
+    def deliver_pending(self, advert) -> None:
+        """Give a new advert the packets heard for its pair before it existed, oldest first."""
+        waiting = self._pending.pop((advert.device_address, advert.scanner_address), None)
+        if not waiting:
+            return
+        cutoff = monotonic_time_coarse() - PENDING_SECS
+        for rssi, stamp in waiting:
+            if stamp < cutoff:
+                continue
+            if advert.add_packet(rssi, stamp):
+                self.packets += 1
+            else:
+                self.packets_skipped += 1
 
     def _esphome_entries(self):
         return self._coordinator.hass.config_entries.async_entries(ESPHOME_DOMAIN)
@@ -190,11 +219,14 @@ class PacketListener:
         except Exception:  # noqa: BLE001 - a changed signature: leave this proxy to the poll
             self._warn_once("add", "Packet listener could not add its handler", exc_info=True)
             return False
-        self._attached[entry.entry_id] = (connection, remove)
+        self._attached[entry.entry_id] = (connection, remove, mac_norm(scanner.address))
         return True
 
     def _detach(self, entry_id: str) -> None:
-        _connection, remove = self._attached.pop(entry_id)
+        _connection, remove, scanner_address = self._attached.pop(entry_id)
+        for key in [k for k in self._pending if k[1] == scanner_address]:
+            del self._pending[key]
+        self._release(scanner_address)
         try:
             remove()
         except Exception:  # noqa: BLE001 - the connection may be gone already
@@ -204,6 +236,7 @@ class PacketListener:
         """Remove every handler (unload, reload, reload_code)."""
         self.closed = True
         self._pending.clear()
+        self._release()
         for entry_id in list(self._attached):
             self._detach(entry_id)
 
@@ -224,15 +257,16 @@ class PacketListener:
                     adv = advertisements[i]
                     if (key := targets.get(adv.address)) is None:
                         continue
-                    if (device := devices.get(key)) is None:
-                        continue
-                    advert = device.adverts.get((device.address, scanner_address))
+                    device = devices.get(key)
+                    advert = device.adverts.get((key, scanner_address)) if device is not None else None
                     if advert is None:
-                        # The poll makes the advert (it needs habluetooth's copy for the other fields);
-                        # the new advert takes these first (BermudaAdvert.__init__).
-                        waiting = pending.setdefault((device.address, scanner_address), [])
-                        if len(waiting) < PENDING_MAX:
-                            waiting.append((adv.rssi, now))
+                        # The poll makes the device and advert (it needs habluetooth's copy for the
+                        # other fields); the new advert takes these first (BermudaAdvert.__init__).
+                        waiting = pending.setdefault((key, scanner_address), [])
+                        if len(waiting) >= PENDING_MAX:
+                            del waiting[0]  # keep the newest: the poll's copy is the newest
+                            self.packets_skipped += 1
+                        waiting.append((adv.rssi, now))
                     elif advert.add_packet(adv.rssi, now):
                         self.packets += 1
                         device.last_seen = max(device.last_seen, advert.stamp)
@@ -243,6 +277,10 @@ class PacketListener:
                 self._warn_once(
                     "handler", "Packet listener stopped: an advert batch had an unexpected shape", exc_info=True
                 )
+                try:
+                    self._release()
+                except Exception:  # noqa: BLE001
+                    _LOGGER.debug("Packet listener: releasing adverts failed", exc_info=True)
 
         return on_raw_advertisements
 
