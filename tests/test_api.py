@@ -395,7 +395,7 @@ def test_history_and_path_loss_parameters_ride_along():
     scanner = with_hist["devices"]["aa:bb:cc:dd:ee:ff"]["scanners"]["f1:74:64:00:00:01"]
     assert scanner["history"] == [[-63, 999.0], [-65, 998.0], [-70, 996.5], [-61, 995.0]]
 
-    advert.hist_rssi = [-63, None, -70, -61]   # a missing sample is dropped from both columns
+    advert.hist_rssi = [-63, None, -70, -61]  # a missing sample is dropped from both columns
     cols = async_get_advert_snapshot(hass, tracked_only=True, include_history=True, history_columns=True)
     scanner = cols["devices"]["aa:bb:cc:dd:ee:ff"]["scanners"]["f1:74:64:00:00:01"]
     assert "history" not in scanner
