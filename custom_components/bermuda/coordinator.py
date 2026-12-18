@@ -867,6 +867,11 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
             if refresh_findmy is not None:
                 refresh_findmy()
 
+            if self.packet_listener is not None:
+                # Before the gather: a proxy's replaced connection gives its pairs back to
+                # the poll now, not after the gather has skipped their new packets.
+                self.packet_listener.refresh()
+
             # The main "get all adverts from the backend" part.
             result_gather_adverts = self._async_gather_advert_data()
 
@@ -939,7 +944,6 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
                 self._fast_addresses = self._fast_sample_addresses()
                 if self.packet_listener is not None:
                     self.packet_listener.set_addresses(self._fast_addresses)
-                    self.packet_listener.refresh()
 
         finally:
             # end of async update

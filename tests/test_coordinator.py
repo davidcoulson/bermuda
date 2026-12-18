@@ -228,6 +228,7 @@ def test_async_update_data_internal_single_pass_per_device():
         update_metadevices=lambda: None,
         _get_or_create_device=lambda addr: None,
         _seed_configured_devices_done=False,
+        packet_listener=None,
         prune_devices=lambda: None,
         _refresh_area_by_min_distance=MagicMock(),
     )

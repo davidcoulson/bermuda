@@ -213,6 +213,7 @@ def test_listener_off_leaves_the_advert_as_main():
     rig.hear(-62, 1000.25)
     assert rig.advert.hist_rssi == [-62, -60]
     assert "packet_stamp" not in vars(rig.advert)
+    assert "packet_until" not in vars(rig.advert)
     assert "meta_stamp" not in vars(rig.advert)
 
 
@@ -260,11 +261,11 @@ async def test_pairs_the_listener_stops_hearing_go_back_to_the_poll(hass, setup_
             connection.deliver(FakeBatch((TRACKED, -61)))
         assert advert.packet_stamp == stamp
 
-    # The proxy's entry unloads: its pairs are the poll's again at once.
+    # The proxy's entry unloads: its later packets are the poll's again at once.
     listener_takes_one()
     ESPHOME_ENTRIES[0].state = ConfigEntryState.NOT_LOADED
     listener.refresh()
-    assert advert.packet_stamp == 0
+    assert advert.packet_until == stamp + pl.PACKET_RELEASE_SLACK
     _hear(scanner, TRACKED, -78, stamp + 0.4)
     coordinator._async_fast_collect()
     assert advert.hist_rssi[0] == -78
@@ -275,19 +276,52 @@ async def test_pairs_the_listener_stops_hearing_go_back_to_the_poll(hass, setup_
     stamp += 2
     listener_takes_one()
     listener.set_addresses(frozenset())
-    assert advert.packet_stamp == 0
+    assert advert.packet_until == stamp + pl.PACKET_RELEASE_SLACK
+
+
+def test_a_released_pair_never_counts_a_taken_packet_again():
+    rig = _Rig(OPTS | {CONF_FAST_SAMPLING_INTERVAL: 0.25})
+    rig.hear(-60, 1000.0)
+    advert = rig.advert
+    assert advert.add_packet(-62, 1001.0)
+    rig.hear(-62, 1001.004)  # habluetooth's copy: the fast step reads its other fields
+    listener = PacketListener(SimpleNamespace(devices={rig.parent.address: rig.parent}))
+    rig.parent.adverts = {(rig.parent.address, rig.scanner.address): advert}
+    listener._targets = {1: rig.parent.address}
+    listener._release()
+    rig.hear(-62, 1001.004)  # the full cycle finds the same copy again
+    assert advert.hist_rssi == [-62, -60]
+    rig.hear(-62, 1001.01)  # a copy not read yet, a tick later: still the listener's
+    assert advert.hist_rssi == [-62, -60]
+    rig.hear(-80, 1001.3)  # a newer packet: the poll's
+    assert advert.hist_rssi == [-80, -62, -60]
+
+
+async def test_a_replaced_connection_is_noticed_before_the_gather(hass, setup_bermuda_entry):
+    coordinator, scanner, connection, _listener = await _attached(hass, setup_bermuda_entry)
+    advert = next(iter(coordinator._get_device(TRACKED).adverts.values()))
+    stamp = time.monotonic() + 1
+    with patch.object(pl, "monotonic_time_coarse", return_value=stamp):
+        connection.deliver(FakeBatch((TRACKED, -80)))
+    ESPHOME_ENTRIES[0].runtime_data.client._connection = FakeConnection()  # reconnected
+    _hear(scanner, TRACKED, -85, stamp + 0.3)  # on the new connection, before the next cycle
+    coordinator._async_update_data_internal()
+    assert advert.hist_rssi[:2] == [-85, -80]
 
 
 async def test_handler_failure_gives_pairs_back_to_the_poll(hass, setup_bermuda_entry):
     coordinator, _scanner, connection, listener = await _attached(hass, setup_bermuda_entry)
     advert = next(iter(coordinator._get_device(TRACKED).adverts.values()))
-    connection.deliver(FakeBatch((TRACKED, -61)))
-    assert advert.packet_stamp
+    connection.deliver(FakeBatch((TRACKED, -61), ("4A:00:00:00:00:09", -70)))
+    listener.set_addresses(frozenset({TRACKED, "4A:00:00:00:00:09"}))
+    connection.deliver(FakeBatch(("4A:00:00:00:00:09", -70)))  # waits for a device
+    assert listener._pending
     broken = FakeBatch()
     broken.advertisements = None
     connection.deliver(broken)
     assert listener.failed
-    assert advert.packet_stamp == 0
+    assert advert.packet_until == advert.packet_stamp + pl.PACKET_RELEASE_SLACK
+    assert not listener._pending  # a later advert must not take them and reopen the window
 
 
 async def test_packets_for_a_tracked_address_with_no_device_wait_too(hass, setup_bermuda_entry):

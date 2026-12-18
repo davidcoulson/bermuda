@@ -360,6 +360,10 @@ DOCS[CONF_PACKET_LISTENER] = (
 # seconds). shortcut: a stall over 1 s between the two handlers would count one packet
 # twice; match on batch identity instead if that is ever seen.
 PACKET_STAMP_SLACK = 1.0
+# Once the listener lets a pair go (PacketListener._release) only habluetooth's copy of
+# its last packet, a clock tick or two later, is still the listener's; anything newer
+# (a reconnected proxy's packets included) is the poll's.
+PACKET_RELEASE_SLACK = 0.02
 
 
 CONF_CREATE_SCANNER_ENTITIES, DEFAULT_CREATE_SCANNER_ENTITIES = "create_scanner_entities", True

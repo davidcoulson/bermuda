@@ -30,7 +30,7 @@ from typing import TYPE_CHECKING, Any
 from bluetooth_data_tools import monotonic_time_coarse
 from homeassistant.config_entries import ConfigEntryState
 
-from .const import _LOGGER
+from .const import _LOGGER, PACKET_RELEASE_SLACK
 from .util import mac_norm
 
 if TYPE_CHECKING:
@@ -115,19 +115,31 @@ class PacketListener:
 
     def _release(self, scanner_address: str | None = None, keys=None) -> None:
         """
-        Give pairs the listener no longer follows back to the poll.
+        Give pairs the listener stops hearing (detached, failed, address untracked) back to the poll.
 
-        update_advertisement skips a poll reading within PACKET_STAMP_SLACK of the
-        listener's newest; once the listener stops hearing a pair (detached, failed,
-        address no longer tracked) that would hide the poll's next readings.
+        update_advertisement skips a poll reading up to an advert's packet_until (the
+        listener's newest reading + PACKET_STAMP_SLACK). Cutting that to just after the
+        listener's last packet keeps the packets it took from being counted again, but
+        leaves every later one to the poll. Packets still waiting for an advert are
+        dropped: a new advert taking them would open the window again.
         """
         devices = self._coordinator.devices
         for key in list(self._targets.values()) if keys is None else keys:
             if (device := devices.get(key)) is None:
                 continue
-            for (_address, scanner), advert in device.adverts.items():
-                if scanner_address is None or scanner == scanner_address:
-                    advert.packet_stamp = 0
+            if scanner_address is None:
+                adverts = device.adverts.values()
+            else:
+                adverts = (device.adverts.get((key, scanner_address)),)
+            for advert in adverts:
+                if advert is not None and advert.packet_stamp:
+                    advert.packet_until = min(advert.packet_until, advert.packet_stamp + PACKET_RELEASE_SLACK)
+        for pair in [
+            k
+            for k in self._pending
+            if (keys is None or k[0] in keys) and (scanner_address is None or k[1] == scanner_address)
+        ]:
+            self.packets_skipped += len(self._pending.pop(pair))
 
     def refresh(self) -> None:
         """Attach to every loaded ESPHome proxy's current connection; drop handlers on gone ones. Never raises."""
@@ -222,11 +234,10 @@ class PacketListener:
         self._attached[entry.entry_id] = (connection, remove, mac_norm(scanner.address))
         return True
 
-    def _detach(self, entry_id: str) -> None:
+    def _detach(self, entry_id: str, *, release: bool = True) -> None:
         _connection, remove, scanner_address = self._attached.pop(entry_id)
-        for key in [k for k in self._pending if k[1] == scanner_address]:
-            del self._pending[key]
-        self._release(scanner_address)
+        if release:
+            self._release(scanner_address)
         try:
             remove()
         except Exception:  # noqa: BLE001 - the connection may be gone already
@@ -235,10 +246,9 @@ class PacketListener:
     def close(self) -> None:
         """Remove every handler (unload, reload, reload_code)."""
         self.closed = True
-        self._pending.clear()
-        self._release()
+        self._release()  # every pair at once, not once per proxy
         for entry_id in list(self._attached):
-            self._detach(entry_id)
+            self._detach(entry_id, release=False)
 
     def _handler_for(self, scanner_address: str) -> Callable[[Any], None]:
         devices = self._coordinator.devices

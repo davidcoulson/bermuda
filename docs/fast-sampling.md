@@ -141,12 +141,16 @@ Home Assistant's own subscription or handler.
   listener is on, so the poll never takes a packet before the listener does. When
   the listener stops hearing a pair (its proxy detached or reloaded, the listener
   stopped after an error, the address no longer tracked) the pair goes back to the
-  poll at once. Known limits: a proxy that reconnects and sends packets before the
-  next full cycle re-attaches has its packets in that gap within 1 s of the
-  listener's last one left untaken (a reconnect normally takes longer than 1 s), and
-  a stall over 1 s between the two handlers of one batch would count one packet
-  twice.
-- **Reconnects and reloads.** Each full cycle it checks every loaded ESPHome entry's
+  poll at once: its window shrinks to the listener's last packet plus a clock tick
+  (`PACKET_RELEASE_SLACK`, 20 ms), so the packets it took are never counted again and
+  everything newer is the poll's, and its packets still waiting for an advert are
+  dropped. The full cycle checks the proxies' connections before it gathers, so a
+  reconnected proxy's new packets are the poll's in that same cycle. Known limits: a
+  fast step that runs between a reconnect and the next full cycle skips the new
+  connection's packets within 1 s of the listener's last one (a reconnect normally
+  takes longer than 1 s), and a stall over 1 s between the two handlers of one batch
+  would count one packet twice.
+- **Reconnects and reloads.** Each full cycle, before the gather, it checks every loaded ESPHome entry's
   current connection, attaches to new ones and removes its handler from replaced ones.
   Disconnected or unloaded proxies are left to the poll. Every handler is removed on
   unload, on an options reload and on `reload_code`.

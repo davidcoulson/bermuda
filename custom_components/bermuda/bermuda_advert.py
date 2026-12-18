@@ -108,10 +108,13 @@ class BermudaAdvert:
     fresh_readings: int = 0
 
     # Packet listener (CONF_PACKET_LISTENER). packet_stamp is the batch time of the
-    # newest reading the listener took (add_packet); meta_stamp the newest stamp whose
+    # newest reading the listener took (add_packet); packet_until the newest poll stamp
+    # that is still one of the listener's packets (cut short when the listener lets the
+    # pair go, PacketListener._release); meta_stamp the newest stamp whose
     # advert the poll has read for its other fields since. Class defaults (0) while the
     # listener is off, so update_advertisement and dump_devices are unchanged.
     packet_stamp: float = 0
+    packet_until: float = 0
     meta_stamp: float = 0
 
     def __hash__(self) -> int:
@@ -235,12 +238,15 @@ class BermudaAdvert:
                 _LOGGER.debug("Advert from %s for %s lacks stamp, unexpected.", scanner.name, self._device.name)
                 return
 
-            if self.packet_stamp and new_stamp <= self.packet_stamp + PACKET_STAMP_SLACK:
+            if self.packet_stamp and new_stamp <= self.meta_stamp:
+                # The poll has read this advert already (the listener's readings make
+                # self.stamp unfit for this test).
+                self.stale_update_count += 1
+                return
+
+            if self.packet_stamp and new_stamp <= self.packet_until:
                 # The packet listener already took this packet's reading (and any before it).
                 # Still read the advert's other fields (names, manufacturer data), once per stamp.
-                if new_stamp == self.meta_stamp:
-                    self.stale_update_count += 1
-                    return
                 reading_taken = True
 
             elif self.stamp > new_stamp:
@@ -397,6 +403,7 @@ class BermudaAdvert:
             # This reading would push out the last one old enough for the velocity gate to compare with.
             return False
         self.packet_stamp = stamp
+        self.packet_until = stamp + PACKET_STAMP_SLACK
         if stamp > self.scanner_device.last_seen:
             self.scanner_device.last_seen = stamp
         self._take_reading(rssi, stamp)
