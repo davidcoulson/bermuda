@@ -41,11 +41,22 @@ if TYPE_CHECKING:
 ESPHOME_DOMAIN = "esphome"
 
 
+# Packets for a tracked device heard before the poll has made its advert for that proxy
+# wait here, at most this many per pair and this long, for the advert to take them.
+PENDING_MAX = 16
+PENDING_SECS = 5.0
+
+
 def raw_advertisements_type() -> type | None:
-    """The raw advert batch message class of aioesphomeapi, or None when it cannot be imported."""
+    """
+    The raw advert batch message class of aioesphomeapi, or None when it cannot be had.
+
+    Only called once a loaded ESPHome entry exists, so ESPHome has imported the module
+    already and this does no import work on the event loop.
+    """
     try:
         from aioesphomeapi import BluetoothLERawAdvertisementsResponse  # noqa: PLC0415
-    except ImportError:
+    except Exception:  # noqa: BLE001 - missing, or a version that fails to import: leave it to the poll
         return None
     return BluetoothLERawAdvertisementsResponse
 
@@ -66,19 +77,19 @@ class PacketListener:
 
     def __init__(self, coordinator: BermudaDataUpdateCoordinator) -> None:
         self._coordinator = coordinator
-        self._msg_type = raw_advertisements_type()
+        self._msg_type: type | None = None  # resolved at the first loaded ESPHome entry
         # ESPHome entry_id -> (the connection it is attached to, its remove callable)
         self._attached: dict[str, tuple[Any, Callable[[], None]]] = {}
         # Integer address as ESPHome sends it -> Bermuda's device key (lower-case mac).
         self._targets: dict[int, str] = {}
         self._targets_from: frozenset[str] | None = None
+        # (device address, proxy address) -> [(rssi, stamp)]: packets with no advert to go in yet.
+        self._pending: dict[tuple[str, str], list[tuple[int, float]]] = {}
         self._warned: set[str] = set()
         self.failed = False
         self.closed = False
         self.packets = 0  # readings taken
-        self.packets_skipped = 0  # tracked packets with no advert yet, or refused by add_packet
-        if self._msg_type is None:
-            self._warn_once("import", "Packet listener is off: aioesphomeapi's raw advert message is not available")
+        self.packets_skipped = 0  # tracked packets refused by add_packet, or no advert came for them
 
     def _warn_once(self, key: str, msg: str, *args, exc_info: bool = False) -> None:
         if key not in self._warned:
@@ -87,7 +98,7 @@ class PacketListener:
 
     @property
     def active(self) -> bool:
-        return self._msg_type is not None and not self.failed and not self.closed
+        return not self.failed and not self.closed
 
     def set_addresses(self, addresses: frozenset[str]) -> None:
         """The tracked addresses (upper-case, as the fast step collects them, rotating ones included)."""
@@ -109,51 +120,78 @@ class PacketListener:
             self._refresh()
         except Exception:  # noqa: BLE001 - the listener must never break the update cycle
             self._warn_once("refresh", "Packet listener could not attach to the ESPHome proxies", exc_info=True)
+        if self._pending:
+            cutoff = monotonic_time_coarse() - PENDING_SECS
+            for key in [k for k, v in self._pending.items() if v[-1][1] < cutoff]:
+                del self._pending[key]  # in place: the handlers hold this dict
+
+    def pop_pending(self, device_address: str, scanner_address: str) -> list[tuple[int, float]]:
+        """The packets heard for this pair before its advert existed, oldest first (BermudaAdvert takes them)."""
+        return self._pending.pop((device_address, scanner_address), [])
 
     def _esphome_entries(self):
         return self._coordinator.hass.config_entries.async_entries(ESPHOME_DOMAIN)
 
     def _refresh(self) -> None:
-        seen = set()
-        for entry in self._esphome_entries():
-            if entry.state is not ConfigEntryState.LOADED:
-                continue
-            data = getattr(entry, "runtime_data", None)
-            client = getattr(data, "client", None)
-            info = getattr(data, "device_info", None)
-            if client is None or info is None:
-                self._warn_once(
-                    "entry", "Packet listener: an ESPHome entry has no client/device_info (%s)", entry.title
-                )
-                continue
-            source = getattr(info, "bluetooth_mac_address", None) or getattr(info, "mac_address", None)
-            scanner = self._coordinator._get_device(source) if source else None  # noqa: SLF001
-            if scanner is None or not scanner.is_remote_scanner:
-                continue  # not a Bluetooth proxy, or not one Bermuda uses yet
-            if not hasattr(client, "_connection"):
-                self._warn_once("connection", "Packet listener: aioesphomeapi's client has no _connection")
-                continue
-            connection = client._connection  # noqa: SLF001
-            if connection is None:
-                continue  # disconnected: the poll carries on, a new connection is picked up next cycle
-            seen.add(entry.entry_id)
-            current = self._attached.get(entry.entry_id)
-            if current is not None and current[0] is connection:
-                continue
-            if current is not None:
-                self._detach(entry.entry_id)
-            add = getattr(connection, "add_message_callback", None)
-            if add is None:
-                self._warn_once("callback", "Packet listener: aioesphomeapi's connection has no add_message_callback")
-                continue
-            try:
-                remove = add(self._handler_for(mac_norm(scanner.address)), (self._msg_type,))
-            except Exception:  # noqa: BLE001 - a changed signature: leave this proxy to the poll
-                self._warn_once("add", "Packet listener could not add its handler", exc_info=True)
-                continue
-            self._attached[entry.entry_id] = (connection, remove)
-        for entry_id in [e for e in self._attached if e not in seen]:
-            self._detach(entry_id)
+        seen: set[str] = set()
+        try:
+            for entry in self._esphome_entries():
+                try:
+                    if self._refresh_entry(entry):
+                        seen.add(entry.entry_id)
+                except Exception:  # noqa: BLE001 - one odd entry must not stop the others
+                    self._warn_once("entry_error", "Packet listener: an ESPHome entry could not be read", exc_info=True)
+        finally:
+            # Handlers on gone (or unreadable) entries come off whatever happened above.
+            for entry_id in [e for e in self._attached if e not in seen]:
+                self._detach(entry_id)
+
+    def _refresh_entry(self, entry) -> bool:  # noqa: PLR0911 - one way out per internal it checks
+        """Attach to this entry's current connection if it is a proxy Bermuda uses. True when attached."""
+        if entry.state is not ConfigEntryState.LOADED:
+            return False
+        data = getattr(entry, "runtime_data", None)
+        client = getattr(data, "client", None)
+        info = getattr(data, "device_info", None)
+        if client is None or info is None:
+            self._warn_once("entry", "Packet listener: an ESPHome entry has no client/device_info (%s)", entry.title)
+            return False
+        if self._msg_type is None:
+            # ESPHome is loaded, so aioesphomeapi is imported: no import work on the event loop here.
+            self._msg_type = raw_advertisements_type()
+            if self._msg_type is None:
+                self.failed = True
+                self._warn_once("import", "Packet listener is off: aioesphomeapi's raw advert message is not available")
+                return False
+        source = getattr(info, "bluetooth_mac_address", None) or getattr(info, "mac_address", None)
+        if not source:
+            self._warn_once("mac", "Packet listener: an ESPHome entry has no MAC address (%s)", entry.title)
+            return False
+        scanner = self._coordinator._get_device(source)  # noqa: SLF001
+        if scanner is None or not scanner.is_remote_scanner:
+            return False  # not a Bluetooth proxy, or not one Bermuda uses yet
+        if not hasattr(client, "_connection"):
+            self._warn_once("connection", "Packet listener: aioesphomeapi's client has no _connection")
+            return False
+        connection = client._connection  # noqa: SLF001
+        if connection is None:
+            return False  # disconnected: the poll carries on, a new connection is picked up next cycle
+        current = self._attached.get(entry.entry_id)
+        if current is not None and current[0] is connection:
+            return True
+        if current is not None:
+            self._detach(entry.entry_id)
+        add = getattr(connection, "add_message_callback", None)
+        if add is None:
+            self._warn_once("callback", "Packet listener: aioesphomeapi's connection has no add_message_callback")
+            return False
+        try:
+            remove = add(self._handler_for(mac_norm(scanner.address)), (self._msg_type,))
+        except Exception:  # noqa: BLE001 - a changed signature: leave this proxy to the poll
+            self._warn_once("add", "Packet listener could not add its handler", exc_info=True)
+            return False
+        self._attached[entry.entry_id] = (connection, remove)
+        return True
 
     def _detach(self, entry_id: str) -> None:
         _connection, remove = self._attached.pop(entry_id)
@@ -165,11 +203,13 @@ class PacketListener:
     def close(self) -> None:
         """Remove every handler (unload, reload, reload_code)."""
         self.closed = True
+        self._pending.clear()
         for entry_id in list(self._attached):
             self._detach(entry_id)
 
     def _handler_for(self, scanner_address: str) -> Callable[[Any], None]:
         devices = self._coordinator.devices
+        pending = self._pending
 
         def on_raw_advertisements(msg) -> None:
             # Runs inside aioesphomeapi's read path for every batch the proxy sends: nothing may escape.
@@ -184,10 +224,16 @@ class PacketListener:
                     adv = advertisements[i]
                     if (key := targets.get(adv.address)) is None:
                         continue
-                    device = devices.get(key)
-                    advert = device.adverts.get((device.address, scanner_address)) if device is not None else None
-                    # No advert yet: the poll creates it from habluetooth's copy, with the advert's other fields.
-                    if advert is not None and advert.add_packet(adv.rssi, now):
+                    if (device := devices.get(key)) is None:
+                        continue
+                    advert = device.adverts.get((device.address, scanner_address))
+                    if advert is None:
+                        # The poll makes the advert (it needs habluetooth's copy for the other fields);
+                        # the new advert takes these first (BermudaAdvert.__init__).
+                        waiting = pending.setdefault((device.address, scanner_address), [])
+                        if len(waiting) < PENDING_MAX:
+                            waiting.append((adv.rssi, now))
+                    elif advert.add_packet(adv.rssi, now):
                         self.packets += 1
                         device.last_seen = max(device.last_seen, advert.stamp)
                     else:
@@ -206,6 +252,7 @@ class PacketListener:
             "failed": self.failed,
             "proxies_attached": len(self._attached),
             "tracked_addresses": len(self._targets),
+            "pairs_waiting_for_advert": len(self._pending),
             "packets_taken": self.packets,
             "packets_skipped": self.packets_skipped,
         }

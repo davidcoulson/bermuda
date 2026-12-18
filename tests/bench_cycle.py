@@ -188,12 +188,20 @@ def _bench_packets(coordinator, scanners, tracked, untracked, rng, heard):  # no
     for label, pool, size in (("tracked", tracked, 2), ("untracked", untracked, 2), ("tracked", tracked, 16)):
         batches = [make_batch(pool, size) for _ in range(20000 // size)]
         stamp = time.monotonic()
+        dt = 0.0
         with patch.object(pl, "monotonic_time_coarse", lambda: stamp):
-            t = time.perf_counter()
-            for handler, batch in batches:
-                handler(batch)
-            dt = time.perf_counter() - t
+            # ~200 packets between cycles (the house's rate), so the per-cycle burst cap
+            # (BermudaAdvert.add_packet) does not turn the timed work into refusals.
+            for start in range(0, len(batches), 200 // size):
+                for device in coordinator.devices.values():
+                    for advert in device.adverts.values():
+                        advert.fresh_readings = 0
+                t = time.perf_counter()
+                for handler, batch in batches[start : start + 200 // size]:
+                    handler(batch)
+                dt += time.perf_counter() - t
         print(f"  packet listener, {label}, {size}/batch: {dt / (len(batches) * size) * 1e6:.2f} us/packet")
     print(
-        f"  packet listener took {listener.packets}, skipped {listener.packets_skipped} (no advert on that proxy yet)"
+        f"  packet listener took {listener.packets}, refused {listener.packets_skipped},"
+        f" waiting for an advert {sum(map(len, listener._pending.values()))}"
     )

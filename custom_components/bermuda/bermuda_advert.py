@@ -39,6 +39,7 @@ from .const import (
 )
 
 # from .const import _LOGGER_SPAM_LESS
+from .packet_listener import PacketListener
 from .util import clean_charbuf, rssi_to_metres
 
 if TYPE_CHECKING:
@@ -98,11 +99,11 @@ class BermudaAdvert:
     # them when it is on. hist_scale multiplies the history list lengths so
     # they cover the same time span; velocity_min_dt stops the velocity gate
     # comparing readings a fraction of a second apart, where RSSI noise alone
-    # looks like a sprint; calc_stamp is the newest stamp the last
-    # calculate_data saw, so it can tell how many readings arrived since.
+    # looks like a sprint; fresh_readings counts the readings since the last
+    # calculate_data (a count, not a stamp: listener packets can share one).
     hist_scale: int = 1
     velocity_min_dt: float = 0
-    calc_stamp: float = 0
+    fresh_readings: int = 0
 
     # Packet listener (CONF_PACKET_LISTENER). packet_stamp is the batch time of the
     # newest reading the listener took (add_packet); meta_stamp the newest stamp whose
@@ -155,6 +156,13 @@ class BermudaAdvert:
         self.manufacturer_data: list[dict[int, bytes]] = []
         self.service_data: list[dict[str, bytes]] = []
         self.service_uuids: list[str] = []
+
+        # Packets the listener heard for this pair before the advert existed come first;
+        # the poll's copy of the latest of them then only gives the advert's other fields.
+        listener = getattr(getattr(parent_device, "_coordinator", None), "packet_listener", None)
+        if isinstance(listener, PacketListener):
+            for rssi, stamp in listener.pop_pending(self.device_address, self.scanner_address):
+                self.add_packet(rssi, stamp)
 
         # Just pass the rest on to update...
         self.update_advertisement(advertisementdata, self.scanner_device)
@@ -360,6 +368,8 @@ class BermudaAdvert:
 
         self.stamp = new_stamp or 0
         self.hist_stamp.insert(0, self.stamp)
+        if self.hist_scale > 1:
+            self.fresh_readings += 1
         # calculate_data() only runs for tracked devices; bound the lists here too.
         keep, keep_rssi = HIST_KEEP_COUNT * self.hist_scale, HIST_RSSI_KEEP_COUNT * self.hist_scale
         del self.hist_rssi[keep_rssi:]
@@ -377,6 +387,10 @@ class BermudaAdvert:
         """
         # Same limits as update_advertisement, and -127 as the coordinator drops it (BlueZ's absent device).
         if not (isinstance(rssi, int) and -127 < rssi <= 20) or stamp < self.stamp:
+            return False
+        if self.fresh_readings >= HIST_KEEP_COUNT * self.hist_scale // 2:
+            # A burst: keep half the history from before the last cycle, so the velocity gate
+            # still has a reference that old and the cycle's median sees every reading it folds.
             return False
         self.packet_stamp = stamp
         if stamp > self.scanner_device.last_seen:
@@ -458,7 +472,7 @@ class BermudaAdvert:
         from dragging it. Otherwise it is simply the latest raw distance.
         """
         if self.hist_scale > 1:
-            fresh = [d for d, st in zip(self.hist_distance, self.hist_stamp, strict=False) if st > self.calc_stamp]
+            fresh = self.hist_distance[: self.fresh_readings]
             if len(fresh) > 1:
                 return median(fresh)
         return self.rssi_distance_raw
@@ -673,7 +687,7 @@ class BermudaAdvert:
                 self.rssi_distance = raw
 
         if self.hist_scale > 1:
-            self.calc_stamp = self.stamp
+            self.fresh_readings = 0
 
         # Trim our history lists
         keep, keep_rssi = HIST_KEEP_COUNT * self.hist_scale, HIST_RSSI_KEEP_COUNT * self.hist_scale

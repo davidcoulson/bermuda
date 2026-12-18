@@ -33,6 +33,7 @@ import voluptuous as vol
 from bluetooth_data_tools import monotonic_time_coarse
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import callback
+from homeassistant.helpers import config_validation as cv
 from homeassistant.util import slugify
 
 from .bermuda_findmy import FindMyAccessoryKeys
@@ -621,7 +622,7 @@ _MANAGED_OPTION_SCHEMA = vol.Schema(
         vol.Optional("fast_sampling_interval"): vol.All(
             vol.Coerce(float), vol.Any(vol.In([0.0]), vol.Range(min=FAST_SAMPLING_MIN, max=FAST_SAMPLING_MAX))
         ),
-        vol.Optional("packet_listener"): vol.Coerce(bool),
+        vol.Optional("packet_listener"): cv.boolean,  # "off"/"false" strings mean off
         vol.Optional("create_scanner_entities"): vol.Coerce(bool),
         vol.Optional("tile_identity_probes"): vol.Coerce(bool),
         vol.Optional("track_categories"): [str],

@@ -702,6 +702,17 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
         # initial setup, then no updates will be triggered on the co-ordinator.
         # So let's check if we haven't updated recently, and do so...
         if self.stamp_last_update < monotonic_time_coarse() - (UPDATE_INTERVAL * 2):
+            if self.packet_listener is not None:
+                # This runs inside the proxy's batch dispatch, maybe before the listener's handler
+                # has taken the batch; a poll now would take the same packet first.
+                self.hass.loop.call_soon(self._async_bootstrap_update)
+            else:
+                self._async_update_data_internal()
+
+    @callback
+    def _async_bootstrap_update(self) -> None:
+        """async_handle_advert's update, after the batch dispatch it came from (several may queue: one runs)."""
+        if self.stamp_last_update < monotonic_time_coarse() - (UPDATE_INTERVAL * 2):
             self._async_update_data_internal()
 
     def _check_all_platforms_created(self, address):

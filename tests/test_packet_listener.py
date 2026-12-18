@@ -69,7 +69,10 @@ ESPHOME_ENTRIES: list = []
 def fake_esphome_entries():
     """ESPHome config entries as the listener reads them (a real one would make HA load ESPHome)."""
     ESPHOME_ENTRIES.clear()
-    with patch.object(PacketListener, "_esphome_entries", lambda self: list(ESPHOME_ENTRIES)):
+    with (
+        patch.object(PacketListener, "_esphome_entries", lambda self: list(ESPHOME_ENTRIES)),
+        patch.object(pl, "raw_advertisements_type", return_value=FakeBatch),
+    ):
         yield
 
 
@@ -129,11 +132,18 @@ def test_packets_in_one_batch_are_each_a_reading_and_the_poll_adds_none():
     advert.update_advertisement(data, rig.scanner)  # the same stamp again: nothing at all
     assert advert.stale_update_count == stale + 1
 
+    # The listener ran first and a garbage-collection pause came before habluetooth's clock
+    # read: still the same packet.
+    assert advert.add_packet(-63, 1001.0)
+    rig.scanner.async_as_scanner_get_stamp.return_value = 1001.6
+    advert.update_advertisement(_adv_data(-63), rig.scanner)
+    assert advert.hist_rssi[:2] == [-63, -62]
+
     # A packet the listener never saw (a proxy it is not attached to yet) is the poll's to take.
-    rig.scanner.async_as_scanner_get_stamp.return_value = 1001.5
+    rig.scanner.async_as_scanner_get_stamp.return_value = 1002.5
     advert.update_advertisement(_adv_data(-70), rig.scanner)
     assert advert.hist_rssi[0] == -70
-    assert advert.hist_stamp[0] == 1001.5
+    assert advert.hist_stamp[0] == 1002.5
 
 
 def test_add_packet_refuses_bad_rssi_and_old_stamps():
@@ -144,6 +154,30 @@ def test_add_packet_refuses_bad_rssi_and_old_stamps():
     assert not rig.advert.add_packet(-61, 999.0)
     assert rig.advert.hist_rssi == [-60]
     assert rig.advert.packet_stamp == 0  # nothing taken: the poll path stays exactly as main's
+
+
+def test_readings_sharing_the_cycle_tick_all_go_into_the_median():
+    rig = _Rig(OPTS | {CONF_FAST_SAMPLING_INTERVAL: 0.25})
+    rig.hear(-60, 1000.0)
+    rig.calc()
+    advert = rig.advert
+    for rssi in (-62, -62, -90):  # one batch, stamped the same tick the cycle ran in
+        assert advert.add_packet(rssi, 1000.0)
+    assert advert._cycle_reading() == advert.hist_distance[1]  # the median: a -62 reading, not the -90
+
+
+def test_a_burst_keeps_half_the_history_from_before_the_cycle():
+    rig = _Rig(OPTS | {CONF_FAST_SAMPLING_INTERVAL: 0.25})
+    for i in range(30):
+        rig.hear(-60, 990.0 + i * 0.25)
+    rig.calc()
+    advert = rig.advert
+    cap = ba.HIST_KEEP_COUNT * advert.hist_scale // 2
+    taken = sum(advert.add_packet(-90, 1000.0) for _ in range(cap + 10))
+    assert taken == cap
+    assert advert.hist_stamp[cap] < 1000.0  # an older reference survives for the velocity gate
+    rig.calc()
+    assert advert.add_packet(-61, 1001.0)  # a new cycle: taking again
 
 
 def test_listener_off_leaves_the_advert_as_main():
@@ -158,6 +192,57 @@ def test_listener_off_leaves_the_advert_as_main():
 
 
 # --- the coordinator: attach, take, reconnect, unload, fall back -------------------
+
+
+async def _attached(hass, entry):
+    coordinator, scanner = _coordinator_with_scanner(entry)
+    connection = FakeConnection()
+    _esphome_entry(hass, connection)
+    coordinator.packet_listener = listener = PacketListener(coordinator)
+    _hear(scanner, TRACKED, -60, time.monotonic())
+    coordinator._async_update_data_internal()
+    coordinator._async_update_data_internal()
+    assert connection.count() == 1
+    return coordinator, scanner, connection, listener
+
+
+async def test_packets_before_the_advert_exists_wait_for_it(hass, setup_bermuda_entry):
+    coordinator, scanner, connection, listener = await _attached(hass, setup_bermuda_entry)
+    device = coordinator._get_device(TRACKED)
+    device.adverts.clear()  # pruned, or a proxy that has not heard it before
+
+    stamp = time.monotonic() + 1
+    with patch.object(pl, "monotonic_time_coarse", return_value=stamp):
+        connection.deliver(FakeBatch((TRACKED, -61), (TRACKED, -62)))
+    assert listener.diagnostics()["pairs_waiting_for_advert"] == 1
+
+    # The poll makes the advert from habluetooth's copy of the batch's last packet.
+    _hear(scanner, TRACKED, -62, stamp - 0.004)
+    coordinator._async_fast_collect()
+    coordinator._async_update_data_internal()
+    advert = next(iter(device.adverts.values()))
+    assert advert.hist_rssi == [-62, -61]
+    assert listener.diagnostics()["pairs_waiting_for_advert"] == 0
+
+
+async def test_the_start_up_poll_waits_for_the_batch_dispatch(hass, setup_bermuda_entry):
+    coordinator, _scanner, _connection, _listener = await _attached(hass, setup_bermuda_entry)
+    coordinator.stamp_last_update = 0
+    calls = []
+
+    def update():
+        calls.append(1)
+        coordinator.stamp_last_update = time.monotonic()
+
+    with (
+        patch.object(coordinator, "_listeners", {}),
+        patch.object(coordinator, "_async_update_data_internal", update),
+    ):
+        coordinator.async_handle_advert(None, None)
+        coordinator.async_handle_advert(None, None)  # two packets of one batch
+        assert calls == []  # not inside the dispatch
+        await hass.async_block_till_done()
+    assert calls == [1]
 
 
 async def test_listener_takes_tracked_packets_and_follows_the_connection(hass, setup_bermuda_entry):
@@ -282,6 +367,38 @@ async def test_missing_internals_log_once_and_leave_the_poll(hass, setup_bermuda
     assert caplog.text.count("Packet listener is off") == 1
 
 
+async def test_one_odd_esphome_entry_leaves_the_others_attached(hass, setup_bermuda_entry, caplog):
+    coordinator, _scanner = _coordinator_with_scanner(setup_bermuda_entry)
+
+    class Odd:
+        entry_id = title = "odd"
+        state = ConfigEntryState.LOADED
+
+        @property
+        def runtime_data(self):
+            raise RuntimeError("changed")
+
+    ESPHOME_ENTRIES.append(Odd())
+    no_mac = _esphome_entry(hass, FakeConnection(), source=None, entry_id="nomac")
+    no_mac.runtime_data.device_info.mac_address = None
+    connection = FakeConnection()
+    _esphome_entry(hass, connection)
+    coordinator.packet_listener = listener = PacketListener(coordinator)
+    with caplog.at_level(logging.WARNING):
+        listener.refresh()
+        listener.refresh()
+    assert connection.count() == 1
+    assert caplog.text.count("could not be read") == 1
+    assert caplog.text.count("has no MAC address") == 1
+
+
+def test_the_option_takes_only_real_booleans():
+    from custom_components.bermuda.api import _MANAGED_OPTION_SCHEMA  # noqa: PLC0415
+
+    for value in ("false", "off", "0", False):
+        assert _MANAGED_OPTION_SCHEMA({"packet_listener": value}) == {"packet_listener": False}
+
+
 async def test_a_handler_error_never_reaches_the_connection(hass, setup_bermuda_entry, caplog):
     coordinator, scanner = _coordinator_with_scanner(setup_bermuda_entry)
     connection = FakeConnection()
@@ -328,4 +445,3 @@ def test_untracked_packet_costs_one_lookup():
 def test_mac_to_int():
     assert pl.mac_to_int("D2:00:00:00:00:01") == 0xD20000000001
     assert pl.mac_to_int("not a mac") is None
-    assert ba.PACKET_STAMP_SLACK < 0.1  # under one proxy batch period

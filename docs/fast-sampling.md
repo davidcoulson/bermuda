@@ -93,7 +93,7 @@ dictionary lookups.
 - Off: identical distances and identical `dump_devices` fields (the new
   per-advert values are class defaults and only appear on adverts when on).
 - On: `dump_devices` adverts gain `hist_scale`, `velocity_min_dt`,
-  `calc_stamp`, and their history lists are longer. The snapshot API shape is
+  `fresh_readings`, and their history lists are longer. The snapshot API shape is
   unchanged; `history` / `hist_rssi` carry up to 96 samples instead of 16, so
   Sextant's 15 s median gets more samples and its snapshot payload grows.
 - Local USB adapters give no stamps and are left to the full cycle.
@@ -121,14 +121,23 @@ Home Assistant's own subscription or handler.
   tracked devices and the current source addresses of tracked iBeacon, Private BLE,
   FindMy and Tile metadevices, refreshed each cycle) goes into that proxy's
   `hist_rssi` / `hist_stamp`. Each packet is its own reading, stamped with its batch's
-  arrival on the coarse monotonic clock, as habluetooth stamps it. A packet for an
-  advert the poll has not created yet waits for the poll.
+  arrival on the coarse monotonic clock, as habluetooth stamps it. Packets for a
+  pair whose advert the poll has not created yet wait (up to 16, for 5 s); the new
+  advert takes them before the poll's copy, which then only gives the other fields.
+  In a burst, a pair takes at most half its history's length between two full
+  cycles (20 readings at 0.25 s), so the velocity gate keeps a reference from before
+  the last cycle and the cycle's median sees every reading it folds; the rest of the
+  burst is counted in `packets_skipped`.
 - **No double counting.** The advert remembers the newest stamp the listener took
   (`packet_stamp`). When the poll later finds that packet in habluetooth's store
-  (its stamp within `PACKET_STAMP_SLACK`, 50 ms, of the listener's: the two clocks are
-  read a call apart), it adds no reading but still reads the advert's other fields
+  (its stamp no more than `PACKET_STAMP_SLACK`, 1 s, after the listener's: the two
+  clocks are read a handler call apart, plus any garbage-collection pause between the
+  calls), it adds no reading but still reads the advert's other fields
   (names, manufacturer data) once (`meta_stamp`). A newer stamp the listener never saw
-  (a proxy it is not attached to) is the poll's to take, as before.
+  (a proxy it is not attached to, or one reconnected since the last cycle) is the
+  poll's to take, as before. Bermuda's start-up advert callback, which can run a full
+  cycle from inside a proxy's batch, waits until the batch is handled when the
+  listener is on, so the poll never takes a packet before the listener does.
 - **Reconnects and reloads.** Each full cycle it checks every loaded ESPHome entry's
   current connection, attaches to new ones and removes its handler from replaced ones.
   Disconnected or unloaded proxies are left to the poll. Every handler is removed on
@@ -136,6 +145,9 @@ Home Assistant's own subscription or handler.
 - **Failure modes.** It reads ESPHome's `entry.runtime_data.client` and aioesphomeapi's
   private `APIClient._connection`. If either is missing, or the message class cannot
   be imported, it logs one warning and that proxy (or all of them) stays on the poll.
+  Each ESPHome entry is read on its own, so one odd entry leaves the others attached,
+  and handlers on gone entries come off whatever happened. The message class is
+  looked up at the first loaded ESPHome entry, when ESPHome has already imported it.
   Nothing in the handler can raise into aioesphomeapi's read path: the first error
   logs one warning, stops the listener, and the next cycle removes its handlers.
 - **Cost** (`BENCH_PACKETS=1` with the fast-sampling bench command above, dev
@@ -153,7 +165,8 @@ Home Assistant's own subscription or handler.
 1. **Diagnostics** (Bermuda's config entry, Download diagnostics): `packet_listener`
    shows `active: true`, `failed: false`, `proxies_attached` close to the number of
    ESPHome Bluetooth proxies (~148), and `packets_taken` rising between two downloads a
-   minute apart. A large `packets_skipped` share only means adverts not yet created.
+   minute apart. `packets_skipped` counts burst packets past the cap; a large share
+   means a device sending faster than the cap allows.
 2. **Log**: no `Packet listener` warnings after the reload.
 3. **Readings per pair**: a `bermuda.dump_devices` with `configured_devices: true`,
    counted with the supply study's `rates.py` / `totals.py`, against `supply.md`'s
@@ -161,7 +174,8 @@ Home Assistant's own subscription or handler.
 4. **Double-count check**: collars on single-radio proxies lose nothing to the poll
    today (0.13 readings a second per pair). They must stay near 0.13; about 0.26 would
    mean the poll is counting the listener's readings again. In the same dump, tracked
-   adverts on ESPHome proxies have `packet_stamp` within 50 ms of `stamp` or behind it.
+   adverts on ESPHome proxies have `packet_stamp` equal to `stamp` or within a second
+   of it.
 5. **Cost**: `sensor.home_assistant_core_cpu_percent`, an hour before against an hour
    after; expect under ~1 point more.
 6. **Undo**: `bermuda.set_options` with `packet_listener: false` (Bermuda reloads).
