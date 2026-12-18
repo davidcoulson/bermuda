@@ -99,7 +99,8 @@ def test_default_reproduces_main(options):
         rig.calc()
         out.append(round(rig.advert.rssi_distance, 6))
     assert out == GOLDEN
-    assert set(vars(rig.advert)) - ba.NOT_DUMPED == MAIN_ATTRS
+    # Besides those, the history counter and the velocity memo: neither is dumped.
+    assert set(vars(rig.advert)) == MAIN_ATTRS | {"_hist_gen", "_velo_memo"}
     assert set(rig.advert.to_dict()) == MAIN_ATTRS - {"options"}
 
 

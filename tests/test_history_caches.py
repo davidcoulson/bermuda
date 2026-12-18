@@ -1,5 +1,6 @@
 """The advert's two caches change no answer: calculate_data's velocity memo and the snapshot's history tuples."""
 
+import hashlib
 import random
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -78,6 +79,25 @@ def test_velocity_memo_changes_nothing(options):
             for name in ("rssi_distance", "hist_velocity", "hist_distance_by_interval", "hist_distance", "hist_stamp"):
                 assert getattr(memo.advert, name) == getattr(plain.advert, name), (now, name)
     assert 0 < walks[id(memo.advert)] < walks[id(plain.advert)]
+
+
+# Every cycle's velocity and distance (to 9 places) as main (d47fd47) worked them out for
+# _script(3), hashed: without fast sampling, and with it.
+MAIN_VELOCITIES = {False: "e8b9af27520c6f6a892cb09e22fa7f0a059942d2", True: "7666cf6ea2d00f9b5dc11d94c0291a7823d924f3"}
+
+
+@pytest.mark.parametrize("fast", [False, True])
+def test_velocities_are_the_ones_main_worked_out(fast):
+    """The walk moved to _peak_velocity as it was: approaches, retreats, shared stamps, arrivals after a silence."""
+    rig = _Rig(FAST if fast else OPTS)
+    out = []
+    for now, events in _script(3, fast=fast):
+        _apply(rig, now, events)
+        rig.calc()
+        distance = rig.advert.rssi_distance
+        out.append(f"{[round(v, 9) for v in rig.advert.hist_velocity[:1]]} {distance and round(distance, 9)}")
+    assert len({line.split("]")[0] for line in out}) > 100  # many different velocities, not a flat run
+    assert hashlib.sha1("\n".join(out).encode(), usedforsecurity=False).hexdigest() == MAIN_VELOCITIES[fast]
 
 
 def _columns(rig):
