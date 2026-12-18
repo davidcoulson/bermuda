@@ -67,6 +67,10 @@ def advert_is_settled(advert) -> bool:
     return advert.new_stamp is None and advert.rssi_distance is None and not advert.hist_distance_by_interval
 
 
+# Instance attributes dump_devices leaves out (BermudaAdvert.to_dict): a counter and two caches.
+NOT_DUMPED: Final = frozenset({"fresh_readings", "_hist_gen", "_velo_memo", "_hist_cols"})
+
+
 class BermudaAdvert:
     """
     Represents details from a scanner relevant to a specific device.
@@ -116,6 +120,16 @@ class BermudaAdvert:
     packet_stamp: float = 0
     packet_until: float = 0
     meta_stamp: float = 0
+
+    # Caches, left out of dump_devices (NOT_DUMPED). _hist_gen counts the changes to the
+    # rssi, stamp and distance histories: _take_reading and _update_raw_distance, the only
+    # two that write them, bump it (calculate_data only cuts them shorter, and both caches
+    # also go by the lengths). _velo_memo is calculate_data's last velocity with what it
+    # was worked out from; _hist_cols the history tuples of the last snapshot
+    # (api.async_get_advert_snapshot).
+    _hist_gen: int = 0
+    _velo_memo: tuple | None = None
+    _hist_cols: tuple | None = None
 
     def __hash__(self) -> int:
         """The device-mac / scanner mac uniquely identifies a received advertisement pair."""
@@ -353,6 +367,7 @@ class BermudaAdvert:
 
     def _take_reading(self, rssi, new_stamp: float | None) -> None:
         """Add one rssi reading, heard at new_stamp, to the history lists."""
+        self._hist_gen += 1
         self.rssi = rssi
         self.hist_rssi.insert(0, self.rssi)
 
@@ -430,6 +445,7 @@ class BermudaAdvert:
 
         distance = rssi_to_metres(self.rssi + self.conf_rssi_offset, ref_power, self.conf_attenuation)
         self.rssi_distance_raw = distance
+        self._hist_gen += 1
         if reading_is_new:
             # Add a new historical reading
             self.hist_distance.insert(0, distance)
@@ -487,6 +503,70 @@ class BermudaAdvert:
             if len(fresh) > 1:
                 return median(fresh)
         return self.rssi_distance_raw
+
+    def _peak_velocity(self, raw) -> float:
+        """The velocity gate's figure for ``raw`` against the reading history (see calculate_data)."""
+        if len(self.hist_stamp) > 1:
+            # How far (away) did it travel in how long?
+            # we check this reading against the recent readings to find
+            # the peak average velocity we are alleged to have reached.
+            # With fast sampling, check the reading that will enter the
+            # smoothing (the cycle's median), not just the latest one.
+            velo_newdistance = raw if self.hist_scale > 1 else self.hist_distance[0]
+            velo_newstamp = self.hist_stamp[0]
+            peak_velocity = 0
+            # walk through the history of distances/stamps, and find
+            # the peak
+            # The newest earlier reading to compare with: the previous one,
+            # or with fast sampling the newest one at least a cycle older
+            # (0: none is, so no velocity).
+            first = 1
+            if self.velocity_min_dt:
+                first = next(
+                    (
+                        i
+                        for i in range(1, min(len(self.hist_stamp), len(self.hist_distance)))
+                        if velo_newstamp - self.hist_stamp[i] >= self.velocity_min_dt
+                    ),
+                    0,
+                )
+            if first:
+                delta_t = velo_newstamp - self.hist_stamp[first]
+                delta_d = velo_newdistance - self.hist_distance[first]
+                if delta_t > 0:
+                    peak_velocity = delta_d / delta_t
+            # if our initial reading is an approach, we are done here
+            if peak_velocity >= 0:
+                # islice avoids copying the (small, HIST_KEEP_COUNT-bounded) lists
+                # that a [2:] slice would allocate on every call.
+                for old_distance, old_stamp in zip(
+                    islice(self.hist_distance, first + 1, None),
+                    islice(self.hist_stamp, first + 1, None),
+                    strict=False,
+                ):
+                    if old_stamp is None:
+                        continue  # Skip this iteration if hist_stamp[i] is None
+
+                    delta_t = velo_newstamp - old_stamp
+                    if delta_t <= 0 or delta_t < self.velocity_min_dt:
+                        # Additionally, skip if delta_t is zero or negative
+                        # to avoid division by zero
+                        continue
+                    delta_d = velo_newdistance - old_distance
+
+                    velocity = delta_d / delta_t
+
+                    # Don't use max() as it's slower.
+                    if velocity > peak_velocity:  # noqa: RUF100, PLR1730
+                        # but on subsequent comparisons we only care if they're faster retreats
+                        peak_velocity = velocity
+            # we've been through the history and have peak velo retreat, or the most recent
+            # approach velo.
+            velocity = peak_velocity
+        else:
+            # There's no history, so no velocity
+            velocity = 0
+        return velocity
 
     def calculate_data(self):
         """
@@ -574,66 +654,17 @@ class BermudaAdvert:
 
             # Verify the new reading is vaguely sensible. If it isn't, we
             # ignore it by duplicating the last cycle's reading.
-            if len(self.hist_stamp) > 1:
-                # How far (away) did it travel in how long?
-                # we check this reading against the recent readings to find
-                # the peak average velocity we are alleged to have reached.
-                # With fast sampling, check the reading that will enter the
-                # smoothing (the cycle's median), not just the latest one.
-                velo_newdistance = raw if self.hist_scale > 1 else self.hist_distance[0]
-                velo_newstamp = self.hist_stamp[0]
-                peak_velocity = 0
-                # walk through the history of distances/stamps, and find
-                # the peak
-                # The newest earlier reading to compare with: the previous one,
-                # or with fast sampling the newest one at least a cycle older
-                # (0: none is, so no velocity).
-                first = 1
-                if self.velocity_min_dt:
-                    first = next(
-                        (
-                            i
-                            for i in range(1, min(len(self.hist_stamp), len(self.hist_distance)))
-                            if velo_newstamp - self.hist_stamp[i] >= self.velocity_min_dt
-                        ),
-                        0,
-                    )
-                if first:
-                    delta_t = velo_newstamp - self.hist_stamp[first]
-                    delta_d = velo_newdistance - self.hist_distance[first]
-                    if delta_t > 0:
-                        peak_velocity = delta_d / delta_t
-                # if our initial reading is an approach, we are done here
-                if peak_velocity >= 0:
-                    # islice avoids copying the (small, HIST_KEEP_COUNT-bounded) lists
-                    # that a [2:] slice would allocate on every call.
-                    for old_distance, old_stamp in zip(
-                        islice(self.hist_distance, first + 1, None),
-                        islice(self.hist_stamp, first + 1, None),
-                        strict=False,
-                    ):
-                        if old_stamp is None:
-                            continue  # Skip this iteration if hist_stamp[i] is None
-
-                        delta_t = velo_newstamp - old_stamp
-                        if delta_t <= 0 or delta_t < self.velocity_min_dt:
-                            # Additionally, skip if delta_t is zero or negative
-                            # to avoid division by zero
-                            continue
-                        delta_d = velo_newdistance - old_distance
-
-                        velocity = delta_d / delta_t
-
-                        # Don't use max() as it's slower.
-                        if velocity > peak_velocity:  # noqa: RUF100, PLR1730
-                            # but on subsequent comparisons we only care if they're faster retreats
-                            peak_velocity = velocity
-                # we've been through the history and have peak velo retreat, or the most recent
-                # approach velo.
-                velocity = peak_velocity
+            # The walk reads only the histories and ``raw`` (hist_scale and velocity_min_dt
+            # are set once, in __init__). A cycle with no new reading asks the same question
+            # again - most cycles, as an advert is walked until it times out - so the answer
+            # is kept until one of them changes.
+            velo_key = (self._hist_gen, raw, len(self.hist_distance), len(self.hist_stamp))
+            memo = self._velo_memo
+            if memo is not None and memo[0] == velo_key:
+                velocity = memo[1]
             else:
-                # There's no history, so no velocity
-                velocity = 0
+                velocity = self._peak_velocity(raw)
+                self._velo_memo = (velo_key, velocity)
 
             self.hist_velocity.insert(0, velocity)
 
@@ -715,7 +746,7 @@ class BermudaAdvert:
         # linting and typing can catch errors.
         out = {}
         for var, val in vars(self).items():
-            if var == "fresh_readings":
+            if var in NOT_DUMPED:
                 continue
             if val == self.options:
                 # skip certain vars that we don't want in the dump output.

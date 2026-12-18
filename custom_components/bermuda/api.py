@@ -879,13 +879,26 @@ def async_get_advert_snapshot(
                 # own stamp; strict=False tolerates a transient length skew.
                 if history_columns:
                     # No object per sample (see rssi_history_columns).
-                    rssis, stamps = [], []
-                    for rssi, stamp in zip(hist_rssi, hist_stamp, strict=False):
-                        if rssi is not None and stamp:
-                            rssis.append(rssi)
-                            stamps.append(stamp)
-                    scanners[advert.scanner_address]["hist_rssi"] = tuple(rssis)
-                    scanners[advert.scanner_address]["hist_stamp"] = tuple(stamps)
+                    # The two tuples are kept on the advert until its history next changes
+                    # (BermudaAdvert._hist_gen, and the lengths for a trim): most pairs hear
+                    # nothing new between two snapshots, and building 96 samples a pair for a
+                    # couple of thousand pairs was most of a snapshot's time.
+                    gen = getattr(advert, "_hist_gen", None)  # None: not a BermudaAdvert, nothing is kept
+                    key = (gen, len(hist_rssi), len(hist_stamp))
+                    cols = getattr(advert, "_hist_cols", None)
+                    if gen is None or cols is None or cols[0] != key:
+                        if len(hist_rssi) != len(hist_stamp):
+                            shorter = min(len(hist_rssi), len(hist_stamp))
+                            hist_rssi, hist_stamp = hist_rssi[:shorter], hist_stamp[:shorter]
+                        if None in hist_rssi or not all(hist_stamp):
+                            # Rare: a sample with no rssi or no stamp is left out, pair by pair.
+                            kept = [(r, t) for r, t in zip(hist_rssi, hist_stamp, strict=True) if r is not None and t]
+                            hist_rssi, hist_stamp = [r for r, _ in kept], [t for _, t in kept]
+                        cols = (key, tuple(hist_rssi), tuple(hist_stamp))
+                        if gen is not None:
+                            advert._hist_cols = cols  # noqa: SLF001
+                    scanners[advert.scanner_address]["hist_rssi"] = cols[1]
+                    scanners[advert.scanner_address]["hist_stamp"] = cols[2]
                 else:
                     scanners[advert.scanner_address]["history"] = [
                         [rssi, stamp]
