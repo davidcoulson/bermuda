@@ -707,3 +707,34 @@ async def test_a_reload_with_no_entries_to_set_up_still_succeeds(hass, loaded_en
     await hass.async_block_till_done()
     await _call(hass)
     assert loaded_entry.state is ConfigEntryState.NOT_LOADED
+
+
+async def test_reload_replaces_the_integration_record_and_a_rollback_restores_it(hass, loaded_entry, keep_code):
+    from homeassistant.loader import DATA_INTEGRATIONS
+
+    old_record = hass.data[DATA_INTEGRATIONS][DOMAIN]
+
+    with (
+        patch.object(sys.modules[PKG], "_import_code", _fail_import_after_flow),
+        pytest.raises(HomeAssistantError, match="previous code is running again"),
+    ):
+        await _call(hass)
+    assert hass.data[DATA_INTEGRATIONS][DOMAIN] is old_record  # rolled back
+
+    await _call(hass)
+    assert hass.data[DATA_INTEGRATIONS][DOMAIN] is not old_record  # rescanned from disk
+
+
+async def test_reload_is_refused_when_home_assistant_rejects_the_files(hass, loaded_entry, keep_code):
+    old = sys.modules[PKG]
+
+    async def none_found(hass):
+        return {}
+
+    with (
+        patch.object(sys.modules[PKG], "async_get_custom_components", none_found),
+        pytest.raises(HomeAssistantError, match="does not accept the files"),
+    ):
+        await _call(hass)
+    assert sys.modules[PKG] is old
+    assert loaded_entry.state is ConfigEntryState.LOADED
