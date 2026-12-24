@@ -293,7 +293,7 @@ def test_options_flow_handler_initialises_errors():
     was only initialised on the config flow handler, not the options flow one,
     so opening the FindMy menu raised AttributeError.
     """
-    from pytest_homeassistant_custom_component.common import MockConfigEntry
+    from pytest_homeassistant.common import MockConfigEntry
 
     from custom_components.bermuda.config_flow import BermudaOptionsFlowHandler
     from custom_components.bermuda.const import DOMAIN
@@ -408,7 +408,7 @@ async def test_removing_an_accessory_triggers_an_alignment_save():
     """
     from types import SimpleNamespace
 
-    from pytest_homeassistant_custom_component.common import MockConfigEntry
+    from pytest_homeassistant.common import MockConfigEntry
 
     from custom_components.bermuda.config_flow import BermudaOptionsFlowHandler
     from custom_components.bermuda.const import DOMAIN

@@ -10,7 +10,7 @@ from bleak.backends.device import BLEDevice
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.setup import async_setup_component
 import pytest
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from pytest_homeassistant.common import MockConfigEntry
 
 import custom_components.bermuda.bermuda_advert as ba
 import custom_components.bermuda.packet_listener as pl
