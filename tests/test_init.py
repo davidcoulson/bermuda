@@ -17,7 +17,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers import issue_registry as ir
 
 # from homeassistant.exceptions import ConfigEntryNotReady
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from pytest_homeassistant.common import MockConfigEntry
 
 from custom_components.bermuda.const import DOMAIN, IrkTypes
 from custom_components.bermuda.coordinator import BermudaDataUpdateCoordinator
@@ -26,12 +26,12 @@ from .const import MOCK_CONFIG
 from homeassistant.config_entries import ConfigEntries, ConfigEntryState, OperationNotAllowed
 from homeassistant.exceptions import HomeAssistantError
 
-# from pytest_homeassistant_custom_component.common import AsyncMock
+# from pytest_homeassistant.common import AsyncMock
 
 
 # We can pass fixtures as defined in conftest.py to tell pytest to use the fixture
 # for a given test. We can also leverage fixtures and mocks that are available in
-# Home Assistant using the pytest_homeassistant_custom_component plugin.
+# Home Assistant using the pytest_homeassistant plugin.
 # Assertions allow you to verify that the return value of whatever is on the left
 # side of the assertion matches with the right side.
 async def test_setup_unload_and_reload_entry(
