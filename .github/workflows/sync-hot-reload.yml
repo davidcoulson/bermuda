@@ -1,0 +1,17 @@
+name: Sync hot_reload.py
+
+on:
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  sync:
+    permissions:
+      contents: write
+      pull-requests: write
+    uses: davidcoulson/ha-hot-reload/.github/workflows/sync.yml@main
+    with:
+      path: custom_components/bermuda/hot_reload.py
